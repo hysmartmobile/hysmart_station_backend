@@ -42,7 +42,11 @@ test('password recovery routes are registered and account security is available 
   const app = await read('hysmart station_frontend/src/App.jsx');
   const layout = await read('hysmart station_frontend/src/layouts/AppLayout.jsx');
   assert.match(app, /path="\/reset-password" element={<ResetPasswordPage \/>}/);
-  assert.match(app, /path="account-security" element={<AccountSecurityPage \/>}/);
+  assert.match(app, /path="account-security"\s+element={<AccountSecurityPage \/>}/);
   assert.match(layout, /\['\/account-security', 'Account security', KeyRound\]/);
-  for (const rolesFilter of ["'/support', '/account-security'", "'/accountability', '/support', '/account-security'", "'/stations', '/support', '/account-security'"]) assert.ok(layout.includes(rolesFilter), `account security missing from role filter ${rolesFilter}`);
+  for (const roleSet of ['managerRoutes', 'attendantRoutes', 'generalRoutes']) {
+    const match = layout.match(new RegExp(`const ${roleSet} = new Set\\(([\\s\\S]*?)\\);`));
+    assert.ok(match, `${roleSet} must exist`);
+    assert.match(match[1], /['"]\/account-security['"]/, `account security missing from ${roleSet}`);
+  }
 });

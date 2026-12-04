@@ -14,5 +14,5 @@ test('frontend checks creator access, exposes creator navigation, and redirects 
  const layout = await read('../hysmart station_frontend/src/layouts/AppLayout.jsx');
  assert.match(layout, /apiRequest\('\/creator\/access'/);
  assert.match(layout, /Creator Administrator/);
- assert.match(layout, /nav\('\/creator', \{ replace: true \}\)/);
+ assert.match(layout, /nav\('\/', \{ replace: true \}\)/);
 });

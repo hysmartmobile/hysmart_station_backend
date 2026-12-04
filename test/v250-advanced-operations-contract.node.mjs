@@ -66,6 +66,7 @@ test('escalation worker and PWA safety rules are present', () => {
   const sw = read('../hysmart station_frontend/public/sw.js');
   assert.match(worker, /next_escalation_at/);
   assert.match(worker, /ANOMALY_CASE_ESCALATED/);
-  assert.match(sw, /pathname\.startsWith\('\/api\/'\)/);
-  assert.match(sw, /CACHE_NAME = `\$\{CACHE_PREFIX\}v2\.25\.3`/);
+  assert.match(sw, /const privatePrefixes = \[[\s\S]*?['"]\/api['"][\s\S]*?\]/);
+  assert.match(sw, /path === prefix \|\| path\.startsWith\(`\$\{prefix\}\/`\)/);
+  assert.match(sw, /const CACHE_VERSION = 'v2\.27\.1'/);
 });
