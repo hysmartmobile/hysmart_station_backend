@@ -80,7 +80,14 @@ export function atgIngestRoutes(supabase) {
         quality: reading.quality, device_status: reading.status || null,
         raw_payload: req.body,
       }).select('id').single();
-      if (insert.error?.code === '23505') return res.status(200).json({ data: { accepted: true, duplicate: true, message: 'Duplicate message safely ignored.' } });
+      if (insert.error?.code === '23505') {
+        const now = new Date().toISOString();
+        const heartbeat = await supabase.from('atg_devices')
+          .update({ last_seen_at: now, last_error: null })
+          .eq('id', device.id);
+        if (heartbeat.error) throw heartbeat.error;
+        return res.status(200).json({ data: { accepted: true, duplicate: true, message: 'Duplicate message safely ignored.' } });
+      }
       if (insert.error) throw insert.error;
       const now = new Date().toISOString();
       const update = await supabase.from('atg_devices').update({ last_seen_at: now, last_error: null }).eq('id', device.id);
