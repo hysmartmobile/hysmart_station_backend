@@ -11,6 +11,71 @@ export default function creatorAdminRoutes(config){
  const r=Router();
  r.use(async(req,res,next)=>{try{if(!req.user?.id || !await isActiveCreatorAdmin(req.supabase,req.user.id))return fail(res,403,'CREATOR_ACCESS_DENIED','This account is not authorized for the HySmart creator console. Add this signed-in account to public.creator_admins in Supabase.');req.isHySmartCreator=true;next();}catch(e){next(e);}});
  r.get('/access',(req,res)=>res.json({data:{isCreatorAdmin:true,userId:req.user.id}}));
+ const enterprisePaymentVerificationSchema=z.object({
+  companyId:uuid,
+  quoteReference:z.string().trim().min(4).max(120),
+  amountNaira:z.number().int().positive(),
+  paymentReference:z.string().trim().min(4).max(120),
+  paymentMethod:z.enum(['bank_transfer','cash','card','other']),
+  paidAt:z.string().datetime({offset:true}),
+  evidenceNote:z.string().trim().max(1000).optional()
+ }).strict();
+ r.post('/subscriptions/enterprise/payments/verify',async(req,res,next)=>{
+  const p=enterprisePaymentVerificationSchema.safeParse(req.body);
+  if(!p.success)return fail(res,400,'VALIDATION_ERROR','Provide a valid company, quotation, amount, payment reference, payment method and payment date.');
+  try{
+   const result=await req.supabase.rpc('record_enterprise_payment_verification',{
+    p_company_id:p.data.companyId,
+    p_quote_reference:p.data.quoteReference,
+    p_amount_naira:p.data.amountNaira,
+    p_payment_reference:p.data.paymentReference,
+    p_payment_method:p.data.paymentMethod,
+    p_paid_at:p.data.paidAt,
+    p_evidence_note:p.data.evidenceNote||null,
+    p_actor_user_id:req.user.id
+   });
+   if(result.error){
+    const message=String(result.error.message||'');
+    if(message.includes('COMPANY_NOT_FOUND'))return fail(res,404,'COMPANY_NOT_FOUND','The selected company does not exist.');
+    if(message.includes('CREATOR_ACCESS_DENIED'))return fail(res,403,'CREATOR_ACCESS_DENIED','Active creator administrator approval is required.');
+    if(message.includes('INVALID_ENTERPRISE_PAYMENT'))return fail(res,400,'INVALID_ENTERPRISE_PAYMENT','The Enterprise payment details are invalid.');
+    if(message.includes('ENTERPRISE_PAYMENT_VERIFICATION_ALREADY_EXISTS'))return fail(res,409,'ENTERPRISE_PAYMENT_VERIFICATION_ALREADY_EXISTS','This quotation or payment reference has already been recorded.');
+    throw result.error;
+   }
+   if(!result.data||typeof result.data!=='object')throw new Error('ENTERPRISE_PAYMENT_VERIFICATION_EMPTY_RESULT');
+   return res.status(201).json({data:result.data});
+  }catch(e){next(e);}
+ });
+ const enterpriseActivationSchema=z.object({
+  companyId:uuid,
+  quoteReference:z.string().trim().min(4).max(120),
+  amountNaira:z.number().int().positive(),
+  branchLimit:z.number().int().min(6)
+ }).strict();
+ r.post('/subscriptions/enterprise/activate',async(req,res,next)=>{
+  const p=enterpriseActivationSchema.safeParse(req.body);
+  if(!p.success)return fail(res,400,'VALIDATION_ERROR','Provide a valid company ID, quotation reference, agreed monthly amount and branch limit of at least six.');
+  try{
+   const result=await req.supabase.rpc('activate_enterprise_subscription_from_quote',{
+    p_company_id:p.data.companyId,
+    p_quote_reference:p.data.quoteReference,
+    p_amount_naira:p.data.amountNaira,
+    p_branch_limit:p.data.branchLimit,
+    p_actor_user_id:req.user.id
+   });
+   if(result.error){
+    const message=String(result.error.message||'');
+    if(message.includes('COMPANY_NOT_FOUND'))return fail(res,404,'COMPANY_NOT_FOUND','The selected company does not exist.');
+    if(message.includes('CREATOR_ACCESS_DENIED'))return fail(res,403,'CREATOR_ACCESS_DENIED','Active creator administrator approval is required.');
+    if(message.includes('INVALID_ENTERPRISE_TERMS'))return fail(res,400,'INVALID_ENTERPRISE_TERMS','The Enterprise quotation details are invalid.');
+    if(message.includes('ENTERPRISE_PAYMENT_NOT_VERIFIED'))return fail(res,409,'ENTERPRISE_PAYMENT_NOT_VERIFIED','Verify the Enterprise payment before activating this subscription.');
+    if(message.includes('ENTERPRISE_QUOTE_ALREADY_USED'))return fail(res,409,'ENTERPRISE_QUOTE_ALREADY_USED','This quotation reference has already been used with different activation terms.');
+    throw result.error;
+   }
+   if(!result.data||typeof result.data!=='object')throw new Error('ENTERPRISE_ACTIVATION_EMPTY_RESULT');
+   return res.status(result.data.alreadyProcessed?200:201).json({data:result.data});
+  }catch(e){next(e);}
+ });
  r.get('/dashboard',async(req,res,next)=>{try{
    const db=req.supabase;
    const [companies,subs,attempts,tickets,activeSubs,openTickets]=await Promise.all([
