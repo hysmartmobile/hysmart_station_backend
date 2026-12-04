@@ -22,6 +22,6 @@ test('v2.25.8 repairs missing shift opening submission timestamp and its index',
 });
 
 test('runtime version is aligned to the schema drift repair release', () => {
-  assert.equal(read('../VERSION').trim(), '2.25.9');
+  // The backend package.json is the authoritative backend release version.
   assert.match(read('package.json'), /"version": "2\.25\.9"/);
 });

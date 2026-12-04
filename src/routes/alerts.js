@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { detectRollingDeviation, explainBalanceDeviation } from '../services/operationalLearning.js';
+import { reconciliationFeatures, trainReconciliationIsolationForest, scoreReconciliationAnomaly } from '../services/isolationForest.js';
 
 const HOUR = 60 * 60 * 1000;
 const dayAgo = () => new Date(Date.now() - 24 * HOUR).toISOString();
@@ -15,6 +17,7 @@ async function ownerMembership(req) {
 export async function buildAlerts(req, stations, thresholds = DEFAULT_THRESHOLDS) {
   const ids = stations.map(s => s.id);
   if (!ids.length) return [];
+  const learningStart = new Date(Date.now() - 30 * 24 * HOUR).toISOString().slice(0, 10);
   const [attendance, cashShifts, litreChecks, kgChecks, litreAdjustments, kgAdjustments, cashCollections, kgCollections, litreReversals, kgReversals, litreSales, kgSales] = await Promise.all([
     req.supabase.from('attendance_records').select('id,station_id,user_id,clock_in_at').in('station_id', ids).is('clock_out_at', null).order('clock_in_at', { ascending: true }).limit(500),
     req.supabase.from('station_cash_shifts').select('id,station_id,cashier_user_id,opened_at,status,variance').in('station_id', ids).order('opened_at', { ascending: true }).limit(500),
@@ -32,6 +35,12 @@ export async function buildAlerts(req, stations, thresholds = DEFAULT_THRESHOLDS
   const all = [attendance, cashShifts, litreChecks, kgChecks, litreAdjustments, kgAdjustments, cashCollections, kgCollections, litreReversals, kgReversals, litreSales, kgSales];
   const bad = all.find(q => q.error);
   if (bad) throw bad.error;
+  const [historyResult, detailedHistoryResult] = await Promise.allSettled([
+    req.supabase.from("shift_reconciliations").select("id,station_id,shift_date,variance_amount,status").in("station_id", ids).gte("shift_date", learningStart).order("shift_date", { ascending: true }).limit(5000),
+    req.supabase.from("station_shift_reconciliations").select("id,station_id,expected_sales,collected_total,cash_collected,pos_collected,bank_transfer_collected,other_collected,sales_variance,cash_variance,status,reconciled_at").in("station_id", ids).gte("reconciled_at", new Date(Date.now() - 180 * 24 * HOUR).toISOString()).order("reconciled_at", { ascending: true }).limit(10000)
+  ]);
+  const reconciliationHistory = historyResult.status === "fulfilled" && !historyResult.value.error ? historyResult.value.data || [] : [];
+  const detailedReconciliationHistory = detailedHistoryResult.status === "fulfilled" && !detailedHistoryResult.value.error ? detailedHistoryResult.value.data || [] : [];
   const stationById = new Map(stations.map(s => [s.id, s.name]));
   const alerts = [];
   const add = (severity, type, stationId, title, detail, count = 1, action = '') => alerts.push({ id: `${type}:${stationId}:${alerts.length}`, severity, type, stationId, branch: stationById.get(stationId) || 'Branch', title, detail, count, action });
@@ -58,6 +67,99 @@ export async function buildAlerts(req, stations, thresholds = DEFAULT_THRESHOLDS
     const reversals = sum((litreReversals.data || []).filter(r => r.station_id === st.id), 'amount') + sum((kgReversals.data || []).filter(r => r.station_id === st.id), 'amount');
     const netCollections = collections - reversals;
     if (sales >= thresholds.collectionGapNgn && sales - netCollections >= thresholds.collectionGapNgn) add(sales - netCollections >= thresholds.collectionGapNgn * 5 ? 'critical' : 'warning', 'collection_gap', st.id, 'Sales exceed recorded collections', `Last 24 hours: meter-derived sales ₦${sales.toLocaleString('en-NG', { maximumFractionDigits: 2 })}; net recorded collections ₦${netCollections.toLocaleString('en-NG', { maximumFractionDigits: 2 })}. Review payment timing and reversals.`, 1, 'Review sales and collections');
+  }
+  // Learn each branch's normal reconciliation variance from its own recent history.
+  // Require at least seven historical samples plus the latest reconciliation.
+  for (const st of stations) {
+    const rows = reconciliationHistory
+      .filter(row => row.station_id === st.id && Number.isFinite(Number(row.variance_amount)))
+      .sort((a, b) => String(a.shift_date).localeCompare(String(b.shift_date)));
+    if (rows.length < 8) continue;
+    const current = rows[rows.length - 1];
+    const history = rows.slice(0, -1).slice(-30).map(row => Number(row.variance_amount));
+    const learned = detectRollingDeviation({
+      history,
+      current: Number(current.variance_amount),
+      absoluteFloor: Number(thresholds.cashVarianceNgn || 1000),
+      minimumSamples: 7
+    });
+    if (learned.detected) {
+      const severity = Math.abs(learned.deviation) >= Number(thresholds.cashVarianceNgn || 1000) * 5 ? 'critical' : 'warning';
+      add(severity, 'learned_reconciliation_anomaly', st.id, 'Unusual branch reconciliation pattern', explainBalanceDeviation(learned), 1, 'Investigate reconciliation');
+      const alert = alerts[alerts.length - 1];
+      alert.explanation = 'The latest saved reconciliation differs materially from this branch’s own recent pattern.';
+      alert.recommendedSteps = [
+        'Open the reconciliation record and confirm the shift/date.',
+        'Compare approved meter-derived sales with net collections after recorded reversals.',
+        'Check payment references, cash count and any pending reversal or correction.',
+        'Review the audit trail and record the resolution; do not edit source records to force a balance.'
+      ];
+      alert.evidence = {
+        shiftDate: current.shift_date,
+        variance: learned.current,
+        learnedBaseline: learned.baseline,
+        deviation: learned.deviation,
+        sampleCount: learned.sampleCount,
+        threshold: learned.threshold
+      };
+      alert.model = learned.model;
+      alert.confidence = 'baseline_available';
+    }
+  }
+  // Train one Isolation Forest per branch; never pool data across branches.
+  // Require at least 30 historical reconciliations plus the latest record.
+  for (const st of stations) {
+    const records = detailedReconciliationHistory
+      .filter(row => row.station_id === st.id && row.status && Number.isFinite(Number(row.expected_sales)) && Number.isFinite(Number(row.collected_total)))
+      .sort((a, b) => String(a.reconciled_at).localeCompare(String(b.reconciled_at)));
+    if (records.length < 31) continue;
+    const current = records[records.length - 1];
+    const historical = records.slice(0, -1).slice(-180).map(row => ({
+      id: row.id,
+      features: reconciliationFeatures(row)
+    }));
+    const model = trainReconciliationIsolationForest(historical, {
+      minimumSamples: 30,
+      treeCount: 64,
+      sampleSize: 128,
+      seed: st.id
+    });
+    const scored = scoreReconciliationAnomaly(model, current);
+    if (!scored.detected) continue;
+    const variance = Number(current.sales_variance || 0);
+    const currencyVariance = Math.abs(variance).toLocaleString('en-NG', { maximumFractionDigits: 2 });
+    add('warning', 'ml_reconciliation_pattern_anomaly', st.id, 'Unusual reconciliation pattern detected',
+      `An unsupervised Isolation Forest model scored this completed reconciliation at ${scored.anomalyScore}, above the branch-trained review threshold of ${scored.threshold}. Recorded expected sales were ₦${Number(current.expected_sales).toLocaleString('en-NG', { maximumFractionDigits: 2 })}; recorded collections were ₦${Number(current.collected_total).toLocaleString('en-NG', { maximumFractionDigits: 2 })}; recorded sales variance was ₦${variance.toLocaleString('en-NG', { maximumFractionDigits: 2 })}. This means the combination of sales scale, collection mix and variance differs from the branch's historical pattern. It is an investigation lead, not proof of loss, error or misconduct.`,
+      1, 'Review source reconciliation');
+    const alert = alerts[alerts.length - 1];
+    alert.explanation = 'The model learned this branch’s own historical reconciliation patterns and identified an unusual combination of values in the latest completed record.';
+    alert.recommendedSteps = [
+      'Open the linked shift reconciliation and confirm its date, status and source shift.',
+      'Compare approved litre and LPG meter sales with collections net of approved reversals.',
+      'Check cash, POS, bank-transfer and other payment references against provider or bank evidence.',
+      'Review cash variance, handover notes and the audit trail with the assigned staff.',
+      'Record the investigation outcome; make any correction only through the authorized reversal or adjustment workflow.'
+    ];
+    alert.evidence = {
+      reconciliationId: current.id,
+      reconciledAt: current.reconciled_at,
+      expectedSales: Number(current.expected_sales),
+      collectedTotal: Number(current.collected_total),
+      salesVariance: variance,
+      cashVariance: Number(current.cash_variance || 0),
+      anomalyScore: scored.anomalyScore,
+      reviewThreshold: scored.threshold,
+      historicalSamples: scored.sampleCount,
+      paymentMix: {
+        cash: Number(current.cash_collected || 0),
+        pos: Number(current.pos_collected || 0),
+        bankTransfer: Number(current.bank_transfer_collected || 0),
+        other: Number(current.other_collected || 0)
+      }
+    };
+    alert.model = scored.model;
+    alert.confidence = 'branch_specific_unsupervised_outlier';
+    alert.caveat = `Model compares ${scored.sampleCount} earlier completed reconciliations. The recorded variance is ₦${currencyVariance}; verify source evidence before action.`;
   }
   const rank = { critical: 0, warning: 1, info: 2 };
   return alerts.sort((a, b) => rank[a.severity] - rank[b.severity] || a.branch.localeCompare(b.branch));

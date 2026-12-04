@@ -25,6 +25,7 @@ import accountabilityRoutes from './routes/accountability.js';
 import advancedOperationsRoutes from './routes/advancedOperations.js';
 import supportRoutes from './routes/support.js';
 import creatorAdminRoutes from './routes/creatorAdmin.js';
+import atgManagementRoutes, { atgIngestRoutes } from './routes/atg.js';
 
 export function createApp(config, supabase) {
   const app = express();
@@ -51,8 +52,11 @@ export function createApp(config, supabase) {
   app.use('/api/billing', billingWebhookRoutes(config, supabase));
   // Read-only token-validated invitation preview must be available before authentication.
   app.use('/api', publicInvitationRoutes(supabase));
+  // Hardware devices authenticate with their own per-device credentials.
+  app.use('/api/integrations/atg', atgIngestRoutes(supabase));
   app.use('/api', authMiddleware(supabase));
   app.use('/api/me', meRoutes());
+  app.use('/api/atg', subscriptionAccess(supabase), atgManagementRoutes());
   app.use('/api/billing', billingRoutes(config));
   app.use('/api/companies', companyRoutes());
   app.use('/api/alerts', subscriptionAccess(supabase), alertRoutes());

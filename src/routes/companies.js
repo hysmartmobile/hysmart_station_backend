@@ -642,6 +642,110 @@ export default function companyRoutes() {
     } catch(e) { next(e); }
   });
 
+  r.get('/branch-daily-operations', async (req, res, next) => {
+    try {
+      const date = String(req.query.date || '');
+      const stationId = String(req.query.stationId || '');
+      if (!stationId || !/^[0-9a-f-]{36}$/i.test(stationId) || !validDateRange(date, date)) {
+        return res.status(400).json({ error: { code: 'INVALID_REPORT_FILTER', message: 'Choose a valid branch and reporting date.' } });
+      }
+      const stationQ = await req.supabase.from('stations').select('id,company_id,name,address,status').eq('id', stationId).maybeSingle();
+      if (stationQ.error) throw stationQ.error;
+      if (!stationQ.data) return res.status(404).json({ error: { code: 'BRANCH_NOT_FOUND', message: 'Branch not found.' } });
+      const [leaderQ, managerQ] = await Promise.all([
+        req.supabase.from('company_members').select('role').eq('company_id', stationQ.data.company_id).eq('user_id', req.user.id).eq('status', 'active').in('role', ['COMPANY_OWNER','COMPANY_ADMIN']).maybeSingle(),
+        req.supabase.from('station_members').select('role').eq('station_id', stationId).eq('user_id', req.user.id).eq('status', 'active').eq('role', 'STATION_MANAGER').maybeSingle(),
+      ]);
+      if (leaderQ.error) throw leaderQ.error;
+      if (managerQ.error) throw managerQ.error;
+      if (!leaderQ.data && !managerQ.data) return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Company leadership or this branch’s assigned manager is required.' } });
+
+      const start = `${date}T00:00:00.000+01:00`;
+      const end = new Date(new Date(start).getTime() + 86400000).toISOString();
+      const sid = stationId;
+      const paged = async (make, order) => {
+        const result = await fetchPaged(make, order);
+        if (result.truncated) throw new Error('REPORT_RESULT_LIMIT_EXCEEDED: narrow the date or contact support for this branch history.');
+        return result.rows;
+      };
+      const [tanks, nozzles, pumps, shifts, litreDay, kgDay, litreHistory, kgHistory, deliveriesHistory, litreMovesHistory, kgMovesHistory, litreChecks, kgChecks, litreCollections, kgCollections, litreReversals, kgReversals, openingRows] = await Promise.all([
+        req.supabase.from('station_tanks').select('id,station_id,name,product_id,unit_of_measure,capacity_units,opening_stock_units,status').eq('station_id', sid).order('name'),
+        req.supabase.from('pump_nozzles').select('id,station_id,name,pump_id,tank_id,product_id,status').eq('station_id', sid).order('name'),
+        req.supabase.from('station_pumps').select('id,name').eq('station_id', sid),
+        paged(() => req.supabase.from('station_cash_shifts').select('id,station_id,cashier_user_id,status,opened_at,closed_at,opening_float,counted_cash,expected_cash,variance,close_notes').eq('station_id', sid).gte('opened_at', start).lt('opened_at', end), 'opened_at'),
+        paged(() => req.supabase.from('nozzle_meter_readings').select('id,station_id,nozzle_id,cash_shift_id,previous_meter_litres,current_meter_litres,litres_sold,price_per_litre,expected_amount,recorded_by,recorded_at,status,notes').eq('station_id', sid).gte('recorded_at', start).lt('recorded_at', end), 'recorded_at'),
+        paged(() => req.supabase.from('kg_nozzle_meter_readings').select('id,station_id,nozzle_id,cash_shift_id,previous_meter_kg,current_meter_kg,kg_sold,price_per_kg,expected_amount,recorded_by,recorded_at,status,notes').eq('station_id', sid).gte('recorded_at', start).lt('recorded_at', end), 'recorded_at'),
+        paged(() => req.supabase.from('nozzle_meter_readings').select('id,station_id,nozzle_id,litres_sold,recorded_at,status').eq('station_id', sid).lt('recorded_at', end).eq('status','approved'), 'recorded_at'),
+        paged(() => req.supabase.from('kg_nozzle_meter_readings').select('id,station_id,nozzle_id,kg_sold,recorded_at,status').eq('station_id', sid).lt('recorded_at', end).eq('status','approved'), 'recorded_at'),
+        paged(() => req.supabase.from('tank_deliveries').select('id,station_id,tank_id,quantity_units,quantity_litres,unit_of_measure,delivered_at,supplier_name,delivery_reference').eq('station_id', sid).lt('delivered_at', end), 'delivered_at'),
+        paged(() => req.supabase.from('tank_stock_movements').select('id,station_id,tank_id,movement_type,quantity_litres,created_at').eq('station_id', sid).lt('created_at', end), 'created_at'),
+        paged(() => req.supabase.from('kg_tank_stock_movements').select('id,station_id,tank_id,movement_type,quantity_kg,created_at').eq('station_id', sid).lt('created_at', end), 'created_at'),
+        paged(() => req.supabase.from('tank_stock_checks').select('id,tank_id,book_stock_litres,measured_stock_litres,variance_litres,measurement_method,measured_at,measured_by,notes').eq('station_id', sid).gte('measured_at', start).lt('measured_at', end), 'measured_at'),
+        paged(() => req.supabase.from('kg_tank_stock_checks').select('id,tank_id,book_stock_kg,measured_stock_kg,variance_kg,measurement_method,measured_at,measured_by,notes').eq('station_id', sid).gte('measured_at', start).lt('measured_at', end), 'measured_at'),
+        paged(() => req.supabase.from('sales_collections').select('id,reading_id,cash_shift_id,amount,payment_method,reference,collected_by,collected_at,notes').eq('station_id', sid).gte('collected_at', start).lt('collected_at', end), 'collected_at'),
+        paged(() => req.supabase.from('kg_sales_collections').select('id,reading_id,cash_shift_id,amount,payment_method,reference,collected_by,collected_at,notes').eq('station_id', sid).gte('collected_at', start).lt('collected_at', end), 'collected_at'),
+        paged(() => req.supabase.from('sales_collection_reversals').select('id,collection_id,amount,payment_method,reference,reason,created_by,created_at').eq('station_id', sid).gte('created_at', start).lt('created_at', end), 'created_at'),
+        paged(() => req.supabase.from('kg_sales_collection_reversals').select('id,collection_id,amount,payment_method,reference,reason,created_by,created_at').eq('station_id', sid).gte('created_at', start).lt('created_at', end), 'created_at'),
+        paged(() => req.supabase.from('shift_meter_openings').select('id,cash_shift_id,nozzle_id,unit_of_measure,opening_meter,status,submitted_by,submitted_at,reviewed_by,reviewed_at').eq('station_id', sid), 'submitted_at'),
+      ]);
+      for (const q of [tanks,nozzles,pumps]) if (q.error) throw q.error;
+      const litreRows = litreDay, kgRows = kgDay;
+      const shiftIds = shifts.map(x => x.id);
+      let reconciliationRows = [];
+      for (let i=0;i<shiftIds.length;i+=500) {
+        const chunk = shiftIds.slice(i,i+500);
+        if (!chunk.length) continue;
+        const rows = await paged(() => req.supabase.from('station_shift_reconciliations').select('id,cash_shift_id,expected_sales,collected_total,cash_collected,pos_collected,bank_transfer_collected,other_collected,sales_variance,cash_variance,status,reconciled_by,reconciled_at,notes,handover_note').in('cash_shift_id',chunk), 'reconciled_at');
+        reconciliationRows.push(...rows);
+      }
+      const tankRows = tanks.data || [], nozzleRows = nozzles.data || [], pumpNames = new Map((pumps.data || []).map(p => [p.id,p.name]));
+      const nozzleById = new Map(nozzleRows.map(n => [n.id,n]));
+      const reconciliationByShift = new Map(reconciliationRows.map(x => [x.cash_shift_id,x]));
+      const readings = [
+        ...litreRows.map(x => ({...x, unit:'litre', quantity:Number(x.litres_sold||0), previousMeter:Number(x.previous_meter_litres||0), currentMeter:Number(x.current_meter_litres||0)})),
+        ...kgRows.map(x => ({...x, unit:'kg', quantity:Number(x.kg_sold||0), previousMeter:Number(x.previous_meter_kg||0), currentMeter:Number(x.current_meter_kg||0)})),
+      ].sort((a,b)=>new Date(a.recorded_at)-new Date(b.recorded_at));
+      const approvedReadings = [...litreHistory,...kgHistory];
+      const deliveries = deliveriesHistory;
+      const litreMoves = litreMovesHistory, kgMoves = kgMovesHistory;
+      const tankBalances = tankRows.map(tank => {
+        const unit = tank.unit_of_measure || 'litre';
+        let balance = Number(tank.opening_stock_units || 0);
+        const events = [];
+        for (const d of deliveries) if (d.tank_id===tank.id) events.push({at:d.delivered_at,kind:'in',qty:Number(d.quantity_units ?? d.quantity_litres ?? 0)});
+        for (const r of approvedReadings) { const n=nozzleById.get(r.nozzle_id); if(n?.tank_id===tank.id) events.push({at:r.recorded_at,kind:'out',qty:Number(r.litres_sold ?? r.kg_sold ?? 0)}); }
+        for (const m of [...litreMoves,...kgMoves]) if(m.tank_id===tank.id) events.push({at:m.created_at,kind:m.movement_type==='adjustment_in'?'in':'out',qty:Number(m.quantity_litres ?? m.quantity_kg ?? 0)});
+        events.sort((a,b)=>new Date(a.at)-new Date(b.at));
+        let openingBalance = Number(tank.opening_stock_units || 0);
+        let openingCaptured = false;
+        for (const e of events) {
+          if (!openingCaptured && new Date(e.at).getTime() >= new Date(start).getTime()) { openingBalance = balance; openingCaptured = true; }
+          balance += e.kind==='in'?e.qty:-e.qty;
+        }
+        if (!openingCaptured) openingBalance = balance;
+        const checks = unit==='kg'?kgChecks:litreChecks;
+        const check = checks.filter(x=>x.tank_id===tank.id).sort((a,b)=>new Date(b.measured_at)-new Date(a.measured_at))[0] || null;
+        const daySold = readings.filter(r=>nozzleById.get(r.nozzle_id)?.tank_id===tank.id && r.unit===unit && r.status==='approved').reduce((a,r)=>a+r.quantity,0);
+        const dayDelivered = deliveries.filter(d=>d.tank_id===tank.id && new Date(d.delivered_at).getTime()>=new Date(start).getTime() && new Date(d.delivered_at).getTime()<new Date(end).getTime()).reduce((a,d)=>a+Number(d.quantity_units??d.quantity_litres??0),0);
+        return {tankId:tank.id,name:tank.name,unit,capacity:Number(tank.capacity_units||0),bookClosingStock:balance,remainingPercent:Number(tank.capacity_units)>0?Math.max(0,Math.min(100,balance/Number(tank.capacity_units)*100)):null,dayOpeningStock:openingBalance,deliveredToday:dayDelivered,soldToday:daySold,physicalGauge:check?{measuredStock:Number(check.measured_stock_litres??check.measured_stock_kg),bookStock:Number(check.book_stock_litres??check.book_stock_kg),variance:Number(check.variance_litres??check.variance_kg),measuredAt:check.measured_at,method:check.measurement_method}:null};
+      });
+      const collections = [...(litreCollections||[]),...(kgCollections||[])].sort((a,b)=>new Date(a.collected_at)-new Date(b.collected_at));
+      const paymentTotals = collections.reduce((acc,c)=>{acc[c.payment_method]=(acc[c.payment_method]||0)+Number(c.amount||0);acc.total+=Number(c.amount||0);return acc;},{cash:0,pos:0,bank_transfer:0,other:0,total:0});
+      const reversals = [...(litreReversals||[]),...(kgReversals||[])].sort((a,b)=>new Date(a.created_at)-new Date(b.created_at));
+      const reversalTotal = reversals.reduce((a,r)=>a+Number(r.amount||0),0);
+      const shiftReports = shifts.map(shift=>{
+        const shiftReadings=readings.filter(x=>x.cash_shift_id===shift.id);
+        const shiftCollections=collections.filter(x=>x.cash_shift_id===shift.id);
+        const rec=reconciliationByShift.get(shift.id)||null;
+        const opening=openingRows.filter(x=>x.cash_shift_id===shift.id);
+        return {shiftId:shift.id,cashierUserId:shift.cashier_user_id,status:shift.status,openedAt:shift.opened_at,closedAt:shift.closed_at,openingFloat:Number(shift.opening_float||0),countedCash:shift.counted_cash==null?null:Number(shift.counted_cash),shiftVariance:shift.variance==null?null:Number(shift.variance),closeNotes:shift.close_notes,openMeters:opening.map(x=>({nozzleId:x.nozzle_id,nozzleName:nozzleById.get(x.nozzle_id)?.name||'Unknown nozzle',pumpName:pumpNames.get(nozzleById.get(x.nozzle_id)?.pump_id)||'—',unit:x.unit_of_measure,reading:Number(x.opening_meter),status:x.status,submittedAt:x.submitted_at,reviewedAt:x.reviewed_at})),meterReadings:shiftReadings.map(x=>({id:x.id,nozzleId:x.nozzle_id,nozzleName:nozzleById.get(x.nozzle_id)?.name||'Unknown nozzle',pumpName:pumpNames.get(nozzleById.get(x.nozzle_id)?.pump_id)||'—',unit:x.unit,openingMeter:x.previousMeter,closingMeter:x.currentMeter,quantitySold:x.quantity,expectedAmount:Number(x.expected_amount||0),status:x.status,recordedAt:x.recorded_at,recordedBy:x.recorded_by})),collections:shiftCollections.map(x=>({id:x.id,amount:Number(x.amount||0),method:x.payment_method,reference:x.reference,collectedAt:x.collected_at,collectedBy:x.collected_by,readingId:x.reading_id})),reconciliation:rec?{expectedSales:Number(rec.expected_sales||0),collectedTotal:Number(rec.collected_total||0),cashCollected:Number(rec.cash_collected||0),posCollected:Number(rec.pos_collected||0),bankTransferCollected:Number(rec.bank_transfer_collected||0),otherCollected:Number(rec.other_collected||0),salesVariance:Number(rec.sales_variance||0),cashVariance:Number(rec.cash_variance||0),status:rec.status,reconciledAt:rec.reconciled_at,handoverNote:rec.handover_note||rec.notes||null}:null};
+      });
+      const approved = readings.filter(x=>x.status==='approved');
+      const tankTotals = tankBalances.reduce((acc,t)=>{if(t.unit==='kg'){acc.remainingKg+=t.bookClosingStock;if(t.physicalGauge)acc.physicalGaugeKg+=t.physicalGauge.measuredStock;}else{acc.remainingLitres+=t.bookClosingStock;if(t.physicalGauge)acc.physicalGaugeLitres+=t.physicalGauge.measuredStock;}if(t.physicalGauge)acc.tanksWithPhysicalGauge+=1;return acc;},{remainingLitres:0,remainingKg:0,physicalGaugeLitres:0,physicalGaugeKg:0,tanksWithPhysicalGauge:0});
+      const totals = {approvedLitres:approved.filter(x=>x.unit==='litre').reduce((a,x)=>a+x.quantity,0),approvedKilograms:approved.filter(x=>x.unit==='kg').reduce((a,x)=>a+x.quantity,0),expectedSales:approved.reduce((a,x)=>a+Number(x.expected_amount||0),0),collections:paymentTotals,grossCollections:paymentTotals.total,reversals:reversalTotal,netCollections:paymentTotals.total-reversalTotal,...tankTotals,tankCount:tankBalances.length,shiftCount:shifts.length,openShifts:shifts.filter(x=>x.status==='open').length,unreconciledShifts:shiftReports.filter(x=>x.status==='closed'&&!x.reconciliation).length};
+      res.json({data:{date,branch:{id:sid,name:stationQ.data.name,address:stationQ.data.address,status:stationQ.data.status},currency:await companyCurrency(req,stationQ.data.company_id),totals,tanks:tankBalances,shifts:shiftReports,transactions:readings.map(x=>({id:x.id,shiftId:x.cash_shift_id,nozzleId:x.nozzle_id,nozzleName:nozzleById.get(x.nozzle_id)?.name||'Unknown nozzle',pumpName:pumpNames.get(nozzleById.get(x.nozzle_id)?.pump_id)||'—',unit:x.unit,openingMeter:x.previousMeter,closingMeter:x.currentMeter,quantitySold:x.quantity,expectedAmount:Number(x.expected_amount||0),status:x.status,recordedAt:x.recorded_at,recordedBy:x.recorded_by})),collections,reversals,stockChecks:[...(litreChecks||[]),...(kgChecks||[])],deliveries:deliveries.filter(x=>new Date(x.delivered_at).getTime()>=new Date(start).getTime()&&new Date(x.delivered_at).getTime()<new Date(end).getTime()),warnings:['Tank book balances are calculated from recorded opening stock, recorded deliveries, approved meter sales and approved stock movements through the selected date. They are not live electronic gauge readings.','Pending or rejected meter readings are shown in transaction details but excluded from official sold volume and expected sales.','A physical gauge value appears only when a tank stock check was recorded on the selected date.']}});
+    } catch (e) { next(e); }
+  });
   r.get('/daily-closing-report', async (req, res, next) => {
     try {
       const date = String(req.query.date || '');
