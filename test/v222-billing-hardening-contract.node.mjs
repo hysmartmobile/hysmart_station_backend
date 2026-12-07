@@ -40,3 +40,12 @@ test('billing page discloses manual renewal and immediate unprorated plan change
   assert.match(frontend, /manual monthly payment, not automatic recurring billing/i);
   assert.match(frontend, /unused time is not prorated/i);
 });
+
+test('Enterprise is exposed as a custom-quote plan without changing fixed-price checkout', () => {
+  assert.match(billing, /enterprise:\s*\{\s*id:\s*'enterprise',\s*name:\s*'Enterprise',\s*amount:\s*null,\s*amountNaira:\s*null,\s*branchLimit:\s*null,\s*label:\s*'Custom quote'/);
+  assert.match(billing, /quoteRequired:\s*p\.id === 'enterprise'/);
+  assert.match(billing, /label:\s*p\.label \|\| \(p\.amountNaira == null \? 'Custom quote'/);
+  assert.match(billing, /starter:\s*\{\s*id:\s*'starter',\s*name:\s*'Starter',\s*amount:\s*3000000,\s*amountNaira:\s*30000,\s*branchLimit:\s*1/);
+  assert.match(billing, /multi:\s*\{\s*id:\s*'multi',\s*name:\s*'Multi-Branch',\s*amount:\s*12000000,\s*amountNaira:\s*120000,\s*branchLimit:\s*5/);
+  assert.match(billing, /z\.enum\(\['starter',\s*'multi'\]\)/);
+});
