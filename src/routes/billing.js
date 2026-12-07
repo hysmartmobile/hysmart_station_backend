@@ -5,6 +5,7 @@ import { z } from 'zod';
 const PLANS = {
   starter: { id: 'starter', name: 'Starter', amount: 3000000, amountNaira: 30000, branchLimit: 1 },
   multi: { id: 'multi', name: 'Multi-Branch', amount: 12000000, amountNaira: 120000, branchLimit: 5 },
+  enterprise: { id: 'enterprise', name: 'Enterprise', amount: null, amountNaira: null, branchLimit: null, label: 'Custom quote' },
 };
 const naira = amount => `₦${Number(amount).toLocaleString('en-NG')}`;
 async function ownerCompany(req) {
@@ -59,7 +60,7 @@ export default function billingRoutes(config) {
       const trialEnd = company?.trial_ends_at || null;
       const trialActive = !!trialEnd && new Date(trialEnd).getTime() > Date.now();
       const paidActive = subscription?.status === 'active' && !!subscription.current_period_end && new Date(subscription.current_period_end).getTime() > Date.now();
-      res.json({ data: { companyId: membership.company_id, companyName: company?.name || '', trialStartedAt: company?.trial_started_at || null, trialEndsAt: trialEnd, trialActive, trialExpired: !!trialEnd && !trialActive, subscription: subscription || null, paidActive, branchCount: count || 0, branchLimit: paidActive ? subscription.branch_limit : 0, plans: Object.values(PLANS).map(p => ({ id: p.id, name: p.name, amountNaira: p.amountNaira, branchLimit: p.branchLimit, label: naira(p.amountNaira) })) } });
+      res.json({ data: { companyId: membership.company_id, companyName: company?.name || '', trialStartedAt: company?.trial_started_at || null, trialEndsAt: trialEnd, trialActive, trialExpired: !!trialEnd && !trialActive, subscription: subscription || null, paidActive, branchCount: count || 0, branchLimit: paidActive ? subscription.branch_limit : 0, plans: Object.values(PLANS).map(p => ({ id: p.id, name: p.name, amountNaira: p.amountNaira, branchLimit: p.branchLimit, quoteRequired: p.id === 'enterprise', label: p.label || (p.amountNaira == null ? 'Custom quote' : naira(p.amountNaira)) })) } });
     } catch (e) { next(e); }
   });
 
