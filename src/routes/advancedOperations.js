@@ -15,7 +15,7 @@ async function access(req, stationId) {
   ]);
   if (companyQ.error) throw companyQ.error;
   if (memberQ.error) throw memberQ.error;
-  const owner = ['COMPANY_OWNER', 'COMPANY_ADMIN'].includes(companyQ.data?.role) && companyQ.data?.status === 'active';
+  const owner = ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR'].includes(companyQ.data?.role) && companyQ.data?.status === 'active';
   const manager = memberQ.data?.role === 'STATION_MANAGER' && memberQ.data?.status === 'active';
   const attendant = memberQ.data?.role === 'ATTENDANT' && memberQ.data?.status === 'active';
   return { station: stationQ.data, owner, manager, attendant, canManage: owner || manager, canOperate: owner || manager || attendant };
@@ -28,7 +28,7 @@ async function audit(req, scope, action, entityType, entityId, metadata = {}) {
 
 async function notifyManagers(supabase, scope, fingerprint, title, message, severity = 'warning') {
   const [ownersQ, managersQ] = await Promise.all([
-    supabase.from('company_members').select('user_id').eq('company_id', scope.station.company_id).in('role', ['COMPANY_OWNER','COMPANY_ADMIN']).eq('status', 'active'),
+    supabase.from('company_members').select('user_id').eq('company_id', scope.station.company_id).in('role', ['COMPANY_OWNER','COMPANY_ADMIN','COMPANY_DIRECTOR']).eq('status', 'active'),
     supabase.from('station_members').select('user_id').eq('station_id', scope.station.id).eq('role', 'STATION_MANAGER').eq('status', 'active'),
   ]);
   if (ownersQ.error) throw ownersQ.error;

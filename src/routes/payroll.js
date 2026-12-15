@@ -9,10 +9,10 @@ function validDate(d){if(!datePattern.test(d||''))return false;const x=new Date(
 async function fetchAll(makeQuery, orderColumn, tieBreakers=['id'], cap=100000){const rows=[];for(let offset=0;offset<cap;offset+=1000){let q=makeQuery().order(orderColumn,{ascending:false});for(const col of tieBreakers)q=q.order(col,{ascending:false});q=q.range(offset,Math.min(offset+999,cap-1));const result=await q;if(result.error)throw result.error;rows.push(...(result.data||[]));if(!result.data||result.data.length<1000)return {rows,truncated:false};}return {rows,truncated:true};}
 async function membership(req,stationId){
  const s=await req.supabase.from('stations').select('id,name,company_id,status').eq('id',stationId).maybeSingle();if(s.error)throw s.error;if(!s.data)return {missing:true};
- const [c,m]=await Promise.all([req.supabase.from('company_members').select('role,status').eq('company_id',s.data.company_id).eq('user_id',req.user.id).eq('status','active').in('role',['COMPANY_OWNER','COMPANY_ADMIN']).maybeSingle(),req.supabase.from('station_members').select('role,status').eq('station_id',stationId).eq('user_id',req.user.id).eq('status','active').maybeSingle()]);if(c.error)throw c.error;if(m.error)throw m.error;
+ const [c,m]=await Promise.all([req.supabase.from('company_members').select('role,status').eq('company_id',s.data.company_id).eq('user_id',req.user.id).eq('status','active').in('role',['COMPANY_OWNER','COMPANY_ADMIN','COMPANY_DIRECTOR']).maybeSingle(),req.supabase.from('station_members').select('role,status').eq('station_id',stationId).eq('user_id',req.user.id).eq('status','active').maybeSingle()]);if(c.error)throw c.error;if(m.error)throw m.error;
  return {station:s.data,leader:!!c.data,companyRole:c.data?.role||null,member:m.data?.role||null};
 }
-async function companyLeader(req){const q=await req.supabase.from('company_members').select('company_id,role').eq('user_id',req.user.id).eq('status','active').in('role',['COMPANY_OWNER','COMPANY_ADMIN']).limit(1).maybeSingle();if(q.error)throw q.error;return q.data}
+async function companyLeader(req){const q=await req.supabase.from('company_members').select('company_id,role').eq('user_id',req.user.id).eq('status','active').in('role',['COMPANY_OWNER','COMPANY_ADMIN','COMPANY_DIRECTOR']).limit(1).maybeSingle();if(q.error)throw q.error;return q.data}
 export default function payrollRoutes(){const r=Router();
  r.get('/',async(req,res,next)=>{try{
    const leader=await companyLeader(req);let stationsQ;

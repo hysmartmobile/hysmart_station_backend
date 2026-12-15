@@ -7,7 +7,7 @@ const here=dirname(fileURLToPath(import.meta.url));
 const read=(p)=>readFileSync(resolve(here,p),'utf8');
 test('station listing gives company-wide branches to active owner/director and assigned branches to station staff',()=>{
  const source=read('../src/routes/stations.js');
- assert.match(source,/\.in\('role',\['COMPANY_OWNER','COMPANY_ADMIN'\]\)/);
+ assert.match(source,/\.in\('role',\['COMPANY_OWNER','COMPANY_ADMIN'(?:,'COMPANY_DIRECTOR')?\]\)/);
  assert.match(source,/from\('station_members'\)/);
  assert.match(source,/\.eq\('status','active'\)/);
 });

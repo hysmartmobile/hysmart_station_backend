@@ -134,7 +134,7 @@ async function access(req, stationId) {
   }
 
   const owner =
-    ['COMPANY_OWNER', 'COMPANY_ADMIN'].includes(cm?.role) &&
+    ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR'].includes(cm?.role) &&
     cm?.status === 'active';
 
   const manager =
@@ -573,6 +573,9 @@ export default function controlsRoutes() {
         if (!a) {
           return;
         }
+        if (!a.manager) {
+          return fail(res, 403, 'BRANCH_MANAGER_ENTRY_REQUIRED', 'Only the active manager assigned to this branch may submit stock adjustment requests. Company leadership reviews the request independently.');
+        }
 
         const {
           data: tank,
@@ -658,6 +661,7 @@ export default function controlsRoutes() {
     if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', 'Enter a non-zero kilogram adjustment and explain the reason.');
     try {
       const a = await checked(req, res, parsed.data.stationId, true); if (!a) return;
+      if (!a.manager) return fail(res, 403, 'BRANCH_MANAGER_ENTRY_REQUIRED', 'Only the active manager assigned to this branch may submit stock adjustment requests. Company leadership reviews the request independently.');
       const { data: tank, error: te } = await req.supabase.from('station_tanks').select('id,unit_of_measure').eq('id', parsed.data.tankId).eq('station_id', parsed.data.stationId).maybeSingle();
       if (te) throw te;
       if (!tank) return fail(res, 404, 'INVALID_TANK', 'Choose a tank at this station.');
@@ -859,7 +863,12 @@ export default function controlsRoutes() {
         if (!a) {
           return;
         }
+        if (a.owner) {
+          return fail(res, 403, 'OWNER_OPERATIONAL_ENTRY_DISABLED', 'Company leadership has oversight access and cannot open cashier shifts. The assigned branch manager manages shift assignments.');
+        }
 
+        /*
+         * Branch managers may open a shift for an active branch cashier; attendants may open only their own shift. */
         /*
          * Existing authorization logic preserved:
          * managers/owners can open a shift for another
@@ -938,15 +947,12 @@ export default function controlsRoutes() {
           throw companyMemberError;
         }
 
-        if (
-          !member &&
-          !companyMember
-        ) {
+        if (!member) {
           return fail(
             res,
             400,
             'INVALID_CASHIER',
-            'Cashier must be an active member of this station or company.'
+            'Cashier must be an active staff member assigned to this exact branch.'
           );
         }
 
@@ -1047,6 +1053,9 @@ export default function controlsRoutes() {
         if (!a) {
           return;
         }
+        if (a.owner) {
+          return fail(res, 403, 'OWNER_OPERATIONAL_ENTRY_DISABLED', 'Company leadership has oversight access and cannot close cashier shifts. The assigned branch manager handles shift closure.');
+        }
 
         const {
           data: shift,
@@ -1075,7 +1084,7 @@ export default function controlsRoutes() {
         }
 
         if (
-          !a.owner &&
+          !a.manager &&
           shift.cashier_user_id !==
             req.user.id
         ) {
@@ -1083,7 +1092,7 @@ export default function controlsRoutes() {
             res,
             403,
             'CASHIER_ONLY_CLOSE',
-            'Only the assigned cashier or company owner can close this shift.'
+            "Only the assigned cashier or the active manager assigned to this branch can close this shift."
           );
         }
 
@@ -1174,7 +1183,7 @@ export default function controlsRoutes() {
       const a = await checked(req,res,parsed.data.stationId);
       if (!a) return;
       if (!a.canManage) return fail(res,403,'FORBIDDEN','Only the assigned branch manager or company owner can view daily closing readiness.');
-      const start = `${date}T00:00:00.000Z`, end = new Date(new Date(start).getTime()+86400000).toISOString();
+      const start = `${date}T00:00:00.000+01:00`, end = new Date(new Date(start).getTime()+86400000).toISOString();
       const [shiftsQ, recsQ, closeQ] = await Promise.all([
         req.supabase.from('station_cash_shifts').select('id,status,opened_at,closed_at,cashier_user_id,variance').eq('station_id',parsed.data.stationId).gte('opened_at',start).lt('opened_at',end).order('opened_at'),
         req.supabase.from('station_shift_reconciliations').select('cash_shift_id,expected_sales,collected_total,sales_variance,cash_variance,status,reconciled_at').eq('station_id',parsed.data.stationId),
@@ -1198,7 +1207,7 @@ export default function controlsRoutes() {
       if(!Number.isFinite(requestedDate.getTime()) || requestedDate.toISOString().slice(0,10)!==parsed.data.businessDate) return fail(res,400,'VALIDATION_ERROR','Provide a valid branch, date and optional handover note.');
       const a=await checked(req,res,parsed.data.stationId,true);if(!a)return;
       if(a.owner) return fail(res,403,'MANAGER_SUBMISSION_REQUIRED','A branch manager must submit the daily close for independent owner review.');
-      const start=`${parsed.data.businessDate}T00:00:00.000Z`,end=new Date(new Date(start).getTime()+86400000).toISOString();
+      const start=`${parsed.data.businessDate}T00:00:00.000+01:00`,end=new Date(new Date(start).getTime()+86400000).toISOString();
       const [sq,rq]=await Promise.all([
         req.supabase.from('station_cash_shifts').select('id,status').eq('station_id',parsed.data.stationId).gte('opened_at',start).lt('opened_at',end),
         req.supabase.from('station_shift_reconciliations').select('cash_shift_id,expected_sales,collected_total,sales_variance,cash_variance').eq('station_id',parsed.data.stationId)

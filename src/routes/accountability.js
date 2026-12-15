@@ -12,7 +12,7 @@ const transactionSchema = z.object({
 });
 const responseSchema = z.object({ acknowledge: z.boolean(), note: z.string().trim().max(1000).optional() });
 const resolveSchema = z.object({ note: z.string().trim().min(3).max(1500) });
-const leaders = ['COMPANY_OWNER','COMPANY_ADMIN'];
+const leaders = ['COMPANY_OWNER','COMPANY_ADMIN','COMPANY_DIRECTOR'];
 const typeLabel = value => ({funds_issued:'Funds issued',cash_handover:'Cash handover',cash_remittance:'Cash remittance',staff_advance:'Staff advance',reimbursement:'Reimbursement',shortage_report:'Shortage report',overage_report:'Overage report',other:'Other'}[value] || value);
 function fail(res,status,code,message){return res.status(status).json({error:{code,message}})}
 function validDate(d){if(!/^\d{4}-\d{2}-\d{2}$/.test(d||''))return false;const x=new Date(`${d}T00:00:00Z`);return Number.isFinite(x.getTime())&&x.toISOString().slice(0,10)===d}

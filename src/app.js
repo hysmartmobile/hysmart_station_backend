@@ -5,6 +5,7 @@ import rateLimit from 'express-rate-limit';
 import { requestContext } from './middleware/requestContext.js';
 import { authMiddleware } from './middleware/auth.js';
 import { subscriptionAccess } from './middleware/subscriptionAccess.js';
+import { enterpriseFeatureAccess } from './middleware/enterpriseFeatureAccess.js';
 import { notFound, errorHandler } from './middleware/errors.js';
 import healthRoutes from './routes/health.js';
 import meRoutes from './routes/me.js';
@@ -26,6 +27,8 @@ import advancedOperationsRoutes from './routes/advancedOperations.js';
 import supportRoutes from './routes/support.js';
 import creatorAdminRoutes from './routes/creatorAdmin.js';
 import atgManagementRoutes, { atgIngestRoutes } from './routes/atg.js';
+import priceIntelligenceRoutes from './routes/priceIntelligence.js';
+import groupEnterpriseRoutes from './routes/groupEnterprise.js';
 
 export function createApp(config, supabase) {
   const app = express();
@@ -56,6 +59,9 @@ export function createApp(config, supabase) {
   app.use('/api/integrations/atg', atgIngestRoutes(supabase));
   app.use('/api', authMiddleware(supabase));
   app.use('/api/me', meRoutes());
+  // Apply narrowly scoped Enterprise overdue feature locks after identity is known.
+  // Core station operations and Group Enterprise routes remain outside these locks.
+  app.use('/api', enterpriseFeatureAccess(supabase));
   app.use('/api/atg', subscriptionAccess(supabase), atgManagementRoutes());
   app.use('/api/billing', billingRoutes(config));
   app.use('/api/companies', companyRoutes());
@@ -63,12 +69,14 @@ export function createApp(config, supabase) {
   app.use('/api/notifications', subscriptionAccess(supabase), notificationRoutes());
   app.use('/api/messages', subscriptionAccess(supabase), messageRoutes());
   app.use('/api/creator', creatorAdminRoutes(config));
+  app.use('/api/group-enterprise', groupEnterpriseRoutes(config));
   app.use('/api/support', supportRoutes(config));
   // Enforce the seven-day trial / paid-entitlement policy on operational and
   // team APIs server-side. Billing, /me, company bootstrap/audit, and invitees
   // who have not joined a company remain reachable for recovery/onboarding.
   app.use('/api/attendance', subscriptionAccess(supabase), attendanceRoutes());
   app.use('/api/operations', subscriptionAccess(supabase), operationsRoutes());
+  app.use('/api/price-intelligence', subscriptionAccess(supabase), priceIntelligenceRoutes());
   app.use('/api/advanced-operations', subscriptionAccess(supabase), advancedOperationsRoutes());
   app.use('/api/payroll', subscriptionAccess(supabase), payrollRoutes());
   app.use('/api/accountability', subscriptionAccess(supabase), accountabilityRoutes());

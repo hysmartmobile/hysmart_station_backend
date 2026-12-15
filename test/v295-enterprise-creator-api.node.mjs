@@ -15,6 +15,18 @@ function setup({
   creatorActive = true,
   creatorLookupError = null,
   rpcResult = { data: { processed: true }, error: null },
+  paymentSubmission = {
+    id: '33333333-3333-4333-8333-333333333333',
+    company_id: COMPANY_ID,
+    quote_id: '44444444-4444-4444-8444-444444444444',
+    submitted_by: USER_ID,
+    payment_method: 'bank_transfer',
+    amount_naira: 500000,
+    paystack_reference: null,
+    status: 'pending',
+  },
+  paystackResponse = null,
+  paystackSecretKey = null,
 } = {}) {
   const calls = [];
 
@@ -28,14 +40,16 @@ function setup({
       },
     },
     from(table) {
-      assert.equal(table, 'creator_admins');
+      assert.ok(['creator_admins', 'enterprise_payment_submissions'].includes(table));
       const query = {
         select() { return this; },
         eq() { return this; },
-        maybeSingle: async () => ({
-          data: creatorActive ? { user_id: USER_ID } : null,
-          error: creatorLookupError,
-        }),
+        maybeSingle: async () => table === 'creator_admins'
+          ? {
+              data: creatorActive ? { user_id: USER_ID } : null,
+              error: creatorLookupError,
+            }
+          : { data: paymentSubmission, error: null },
       };
       return query;
     },
@@ -49,27 +63,25 @@ function setup({
   app.use(requestContext);
   app.use(express.json());
   app.use('/api', authMiddleware(supabase));
-  app.use('/api/creator', creatorAdminRoutes({}));
+  const fetchImpl = async () => {
+    assert.ok(paystackResponse, 'Unexpected Paystack HTTP request in test');
+    return {
+      ok: true,
+      json: async () => ({ status: true, data: paystackResponse }),
+    };
+  };
+  app.use('/api/creator', creatorAdminRoutes({ paystackSecretKey }, { fetchImpl }));
   app.use(errorHandler);
 
   return { app, calls };
 }
 
 const paymentBody = {
-  companyId: COMPANY_ID,
-  quoteReference: 'HY-ENT-2026-001',
-  amountNaira: 500000,
-  paymentReference: 'BANK-TRANSFER-001',
-  paymentMethod: 'bank_transfer',
-  paidAt: '2026-12-04T10:30:00+01:00',
-  evidenceNote: 'Payment confirmed against company bank statement',
+  submissionId: '33333333-3333-4333-8333-333333333333',
 };
 
 const activationBody = {
-  companyId: COMPANY_ID,
-  quoteReference: 'HY-ENT-2026-001',
-  amountNaira: 500000,
-  branchLimit: 10,
+  quoteId: '44444444-4444-4444-8444-444444444444',
 };
 
 const auth = { Authorization: 'Bearer valid-token' };
@@ -128,7 +140,7 @@ test('payment verification rejects invalid payloads before calling the RPC', asy
   const response = await request(app)
     .post('/api/creator/subscriptions/enterprise/payments/verify')
     .set(auth)
-    .send({ ...paymentBody, paymentMethod: 'crypto' });
+    .send({ submissionId: 'not-a-uuid' });
 
   assert.equal(response.status, 400);
   assert.equal(response.body.error.code, 'VALIDATION_ERROR');
@@ -147,18 +159,91 @@ test('payment verification calls the correct RPC with the authenticated actor', 
   assert.equal(response.status, 201);
   assert.deepEqual(response.body.data, rpcData);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].name, 'record_enterprise_payment_verification');
+  assert.equal(calls[0].name, 'verify_enterprise_payment_submission');
   assert.deepEqual(calls[0].args, {
-    p_company_id: COMPANY_ID,
-    p_quote_reference: paymentBody.quoteReference,
-    p_amount_naira: paymentBody.amountNaira,
-    p_payment_reference: paymentBody.paymentReference,
-    p_payment_method: paymentBody.paymentMethod,
-    p_paid_at: paymentBody.paidAt,
-    p_evidence_note: paymentBody.evidenceNote,
+    p_submission_id: paymentBody.submissionId,
     p_actor_user_id: USER_ID,
+    p_paystack_transaction_id: null,
+    p_paid_at: null,
+    p_evidence_note: null,
   });
 });
+
+const paystackSubmission = {
+  id: paymentBody.submissionId,
+  company_id: COMPANY_ID,
+  quote_id: activationBody.quoteId,
+  submitted_by: USER_ID,
+  payment_method: 'paystack',
+  amount_naira: 500000,
+  paystack_reference: 'hysmart-enterprise-test-reference',
+  status: 'pending',
+};
+
+const validPaystackTransaction = {
+  id: 987654321,
+  status: 'success',
+  reference: paystackSubmission.paystack_reference,
+  amount: 50000000,
+  currency: 'NGN',
+  paid_at: '2026-12-09T10:00:00.000Z',
+  metadata: {
+    company_id: COMPANY_ID,
+    quote_id: activationBody.quoteId,
+    user_id: USER_ID,
+    payment_purpose: 'enterprise_subscription',
+  },
+};
+
+test('Paystack verification accepts a successful transaction with matching Enterprise metadata', async () => {
+  const { app, calls } = setup({
+    paymentSubmission: paystackSubmission,
+    paystackResponse: validPaystackTransaction,
+    paystackSecretKey: 'test-secret',
+  });
+
+  const response = await request(app)
+    .post('/api/creator/subscriptions/enterprise/payments/verify')
+    .set(auth)
+    .send(paymentBody);
+
+  assert.equal(response.status, 201);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'verify_enterprise_payment_submission');
+  assert.equal(calls[0].args.p_paystack_transaction_id, '987654321');
+  assert.equal(calls[0].args.p_paid_at, validPaystackTransaction.paid_at);
+});
+
+for (const [field, value] of [
+  ['company_id', '99999999-9999-4999-8999-999999999999'],
+  ['quote_id', '88888888-8888-4888-8888-888888888888'],
+  ['user_id', '77777777-7777-4777-8777-777777777777'],
+  ['payment_purpose', 'other_payment'],
+]) {
+  test(`Paystack verification rejects mismatched metadata ${field}`, async () => {
+    const paystackResponse = {
+      ...validPaystackTransaction,
+      metadata: {
+        ...validPaystackTransaction.metadata,
+        [field]: value,
+      },
+    };
+    const { app, calls } = setup({
+      paymentSubmission: paystackSubmission,
+      paystackResponse,
+      paystackSecretKey: 'test-secret',
+    });
+
+    const response = await request(app)
+      .post('/api/creator/subscriptions/enterprise/payments/verify')
+      .set(auth)
+      .send(paymentBody);
+
+    assert.equal(response.status, 409);
+    assert.equal(response.body.error.code, 'PAYSTACK_METADATA_MISMATCH');
+    assert.equal(calls.length, 0);
+  });
+}
 
 test('duplicate payment verification returns HTTP 409', async () => {
   const { app, calls } = setup({
@@ -194,7 +279,7 @@ test('activation without verified payment returns HTTP 409', async () => {
   assert.equal(response.status, 409);
   assert.equal(response.body.error.code, 'ENTERPRISE_PAYMENT_NOT_VERIFIED');
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].name, 'activate_enterprise_subscription_from_quote');
+  assert.equal(calls[0].name, 'activate_accepted_enterprise_quote');
 });
 
 test('successful Enterprise activation returns HTTP 201 and authenticated actor', async () => {
@@ -209,12 +294,9 @@ test('successful Enterprise activation returns HTTP 201 and authenticated actor'
   assert.equal(response.status, 201);
   assert.deepEqual(response.body.data, rpcData);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].name, 'activate_enterprise_subscription_from_quote');
+  assert.equal(calls[0].name, 'activate_accepted_enterprise_quote');
   assert.deepEqual(calls[0].args, {
-    p_company_id: COMPANY_ID,
-    p_quote_reference: activationBody.quoteReference,
-    p_amount_naira: activationBody.amountNaira,
-    p_branch_limit: activationBody.branchLimit,
+    p_quote_id: activationBody.quoteId,
     p_actor_user_id: USER_ID,
   });
 });
@@ -232,12 +314,12 @@ test('idempotent Enterprise activation returns HTTP 200', async () => {
   assert.deepEqual(response.body.data, rpcData);
 });
 
-test('Enterprise activation rejects branch limits below six', async () => {
+test('Enterprise activation rejects invalid quote IDs before calling the RPC', async () => {
   const { app, calls } = setup();
   const response = await request(app)
     .post('/api/creator/subscriptions/enterprise/activate')
     .set(auth)
-    .send({ ...activationBody, branchLimit: 5 });
+    .send({ quoteId: 'not-a-uuid' });
 
   assert.equal(response.status, 400);
   assert.equal(response.body.error.code, 'VALIDATION_ERROR');

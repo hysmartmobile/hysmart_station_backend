@@ -1,16 +1,19 @@
 import { Router } from 'express';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { detectRollingDeviation, explainBalanceDeviation } from '../services/operationalLearning.js';
 import { reconciliationFeatures, trainReconciliationIsolationForest, scoreReconciliationAnomaly } from '../services/isolationForest.js';
+import { forecastTankDepletion } from '../services/demandForecast.js';
 
 const HOUR = 60 * 60 * 1000;
 const dayAgo = () => new Date(Date.now() - 24 * HOUR).toISOString();
 const preferenceSchema = z.object({ stationId: z.string().uuid().nullable().optional(), openShiftHours: z.number().int().min(1).max(72), litreStockVariance: z.number().positive().max(100000), kgStockVariance: z.number().positive().max(100000), cashVarianceNgn: z.number().positive().max(100000000), collectionGapNgn: z.number().positive().max(1000000000), dailySummaryEnabled: z.boolean().default(true) });
 const DEFAULT_THRESHOLDS = { openShiftHours: 12, litreStockVariance: 10, kgStockVariance: 5, cashVarianceNgn: 1000, collectionGapNgn: 10000, dailySummaryEnabled: true };
+const mlFeedbackSchema = z.object({ stationId: z.string().uuid(), reconciliationId: z.string().uuid(), outcome: z.enum(['normal_operation', 'confirmed_discrepancy', 'data_entry_error', 'control_breach', 'insufficient_evidence']), note: z.string().trim().max(2000).optional().default('') }).superRefine((value, ctx) => { if (['confirmed_discrepancy', 'data_entry_error', 'control_breach'].includes(value.outcome) && value.note.length < 8) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['note'], message: 'Add a short evidence-based investigation note (at least 8 characters).' }); });
 const sum = (rows, key) => (rows || []).reduce((n, row) => n + Number(row[key] || 0), 0);
 function fail(res, status, code, message) { return res.status(status).json({ error: { code, message } }); }
 async function ownerMembership(req) {
-  const q = await req.supabase.from('company_members').select('company_id,role').eq('user_id', req.user.id).eq('status', 'active').in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN']).limit(1).maybeSingle();
+  const q = await req.supabase.from('company_members').select('company_id,role').eq('user_id', req.user.id).eq('status', 'active').in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR']).limit(1).maybeSingle();
   if (q.error) throw q.error;
   return q.data;
 }
@@ -35,12 +38,28 @@ export async function buildAlerts(req, stations, thresholds = DEFAULT_THRESHOLDS
   const all = [attendance, cashShifts, litreChecks, kgChecks, litreAdjustments, kgAdjustments, cashCollections, kgCollections, litreReversals, kgReversals, litreSales, kgSales];
   const bad = all.find(q => q.error);
   if (bad) throw bad.error;
-  const [historyResult, detailedHistoryResult] = await Promise.allSettled([
-    req.supabase.from("shift_reconciliations").select("id,station_id,shift_date,variance_amount,status").in("station_id", ids).gte("shift_date", learningStart).order("shift_date", { ascending: true }).limit(5000),
-    req.supabase.from("station_shift_reconciliations").select("id,station_id,expected_sales,collected_total,cash_collected,pos_collected,bank_transfer_collected,other_collected,sales_variance,cash_variance,status,reconciled_at").in("station_id", ids).gte("reconciled_at", new Date(Date.now() - 180 * 24 * HOUR).toISOString()).order("reconciled_at", { ascending: true }).limit(10000)
+  const demandWindowStart = new Date(Date.now() - 30 * 24 * HOUR).toISOString();
+  const [litreDemandHistory, kgDemandHistory, nozzleAssets, tankAssets, stockPositionResults] = await Promise.all([
+    req.supabase.from('nozzle_meter_readings').select('id,station_id,nozzle_id,litres_sold,recorded_at').in('station_id', ids).eq('status', 'approved').gte('recorded_at', demandWindowStart).order('recorded_at', { ascending: false }).limit(30000),
+    req.supabase.from('kg_nozzle_meter_readings').select('id,station_id,nozzle_id,kg_sold,recorded_at').in('station_id', ids).eq('status', 'approved').gte('recorded_at', demandWindowStart).order('recorded_at', { ascending: false }).limit(30000),
+    req.supabase.from('pump_nozzles').select('id,station_id,tank_id').in('station_id', ids).eq('status', 'active').limit(5000),
+    req.supabase.from('station_tanks').select('id,station_id,name,unit_of_measure,status').in('station_id', ids).eq('status', 'active').limit(5000),
+    Promise.all(stations.map(st => req.supabase.rpc('get_station_tank_stock_positions', { p_station_id: st.id })))
   ]);
-  const reconciliationHistory = historyResult.status === "fulfilled" && !historyResult.value.error ? historyResult.value.data || [] : [];
-  const detailedReconciliationHistory = detailedHistoryResult.status === "fulfilled" && !detailedHistoryResult.value.error ? detailedHistoryResult.value.data || [] : [];
+  const demandError = litreDemandHistory.error || kgDemandHistory.error || nozzleAssets.error || tankAssets.error || stockPositionResults.find(result => result.error)?.error;
+  if (demandError) throw demandError;
+  const stockPositions = stockPositionResults.flatMap(result => result.data || []);
+  const [historyResult, detailedHistoryResult, feedbackResult] = await Promise.all([
+    req.supabase.from("shift_reconciliations").select("id,station_id,shift_date,variance_amount,status").in("station_id", ids).gte("shift_date", learningStart).order("shift_date", { ascending: true }).limit(5000),
+    req.supabase.from("station_shift_reconciliations").select("id,station_id,expected_sales,collected_total,cash_collected,pos_collected,bank_transfer_collected,other_collected,sales_variance,cash_variance,status,reconciled_at").in("station_id", ids).gte("reconciled_at", new Date(Date.now() - 180 * 24 * HOUR).toISOString()).order("reconciled_at", { ascending: false }).limit(10000),
+    req.supabase.from("operational_ml_feedback").select("station_id,reconciliation_id,outcome,created_at").in("station_id", ids).order("created_at", { ascending: false }).limit(20000)
+  ]);
+  const historyError = historyResult.error || detailedHistoryResult.error || feedbackResult.error;
+  if (historyError) throw historyError;
+  const reconciliationHistory = historyResult.data || [];
+  const detailedReconciliationHistory = (detailedHistoryResult.data || []).slice().sort((a, b) => String(a.reconciled_at).localeCompare(String(b.reconciled_at)));
+  const feedbackByReconciliation = new Map();
+  for (const item of feedbackResult.data || []) if (!feedbackByReconciliation.has(item.reconciliation_id)) feedbackByReconciliation.set(item.reconciliation_id, item);
   const stationById = new Map(stations.map(s => [s.id, s.name]));
   const alerts = [];
   const add = (severity, type, stationId, title, detail, count = 1, action = '') => alerts.push({ id: `${type}:${stationId}:${alerts.length}`, severity, type, stationId, branch: stationById.get(stationId) || 'Branch', title, detail, count, action });
@@ -67,6 +86,42 @@ export async function buildAlerts(req, stations, thresholds = DEFAULT_THRESHOLDS
     const reversals = sum((litreReversals.data || []).filter(r => r.station_id === st.id), 'amount') + sum((kgReversals.data || []).filter(r => r.station_id === st.id), 'amount');
     const netCollections = collections - reversals;
     if (sales >= thresholds.collectionGapNgn && sales - netCollections >= thresholds.collectionGapNgn) add(sales - netCollections >= thresholds.collectionGapNgn * 5 ? 'critical' : 'warning', 'collection_gap', st.id, 'Sales exceed recorded collections', `Last 24 hours: meter-derived sales ₦${sales.toLocaleString('en-NG', { maximumFractionDigits: 2 })}; net recorded collections ₦${netCollections.toLocaleString('en-NG', { maximumFractionDigits: 2 })}. Review payment timing and reversals.`, 1, 'Review sales and collections');
+  }
+  // Forecast tank depletion from approved meter readings and official book stock only.
+  // Require at least ten active sales days in the last 30 days to avoid misleading new-branch predictions.
+  const nozzleById = new Map((nozzleAssets.data || []).map(row => [row.id, row]));
+  const tankById = new Map((tankAssets.data || []).map(row => [row.id, row]));
+  for (const position of stockPositions) {
+    const tank = tankById.get(position.tank_id);
+    if (!tank || tank.station_id === undefined || position.book_stock_units === null || position.book_stock_units === undefined || !Number.isFinite(Number(position.book_stock_units))) continue;
+    const unit = position.unit_of_measure || tank.unit_of_measure;
+    const isKg = unit === 'kg';
+    const readings = [];
+    const sourceRows = isKg ? (kgDemandHistory.data || []) : (litreDemandHistory.data || []);
+    for (const reading of sourceRows) {
+      if (reading.station_id !== tank.station_id) continue;
+      const nozzle = nozzleById.get(reading.nozzle_id);
+      if (!nozzle || nozzle.tank_id !== tank.id) continue;
+      readings.push({ quantity: isKg ? reading.kg_sold : reading.litres_sold, recordedAt: reading.recorded_at });
+    }
+    const forecast = forecastTankDepletion({ readings, currentStock: position.book_stock_units, now: Date.now(), windowDays: 30, minimumActiveDays: 10 });
+    if (!forecast.available || forecast.estimatedDaysToDepletion === null || forecast.estimatedDaysToDepletion > 7) continue;
+    const unitLabel = isKg ? 'kg' : 'L';
+    const days = forecast.estimatedDaysToDepletion;
+    const severity = days <= 3 ? 'critical' : 'warning';
+    add(severity, 'stock_depletion_forecast', tank.station_id, 'Predicted tank stock depletion', `${tank.name}: official book stock is ${forecast.currentStock.toLocaleString()} ${unitLabel}; recent approved meter history indicates average demand of ${forecast.averageDailyDemand.toLocaleString()} ${unitLabel}/day and estimated depletion in ${days} days.`, 1, 'Review stock and delivery plan');
+    const alert = alerts[alerts.length - 1];
+    alert.explanation = `This short-horizon estimate uses ${forecast.validReadingCount} approved meter readings across ${forecast.activeDays} active days in the last 30 days, mapped to this tank's nozzles. It uses official book stock after approved movements; it does not use pending deliveries or unapproved sales.`;
+    alert.recommendedSteps = [
+      'Verify the current physical tank gauge before making a supply decision.',
+      'Review approved deliveries, pending delivery-gauge approvals and any open stock discrepancies.',
+      'Check the recent nozzle meter readings and operating schedule for unusual demand changes.',
+      'Plan replenishment through the normal supplier and owner/director approval process; HySmart does not place orders automatically.'
+    ];
+    alert.evidence = { tankId: tank.id, tankName: tank.name, unitOfMeasure: unit, currentBookStock: forecast.currentStock, averageDailyDemand: forecast.averageDailyDemand, recentDailyDemand: forecast.recentDailyDemand, priorDailyDemand: forecast.priorDailyDemand, trendRatio: forecast.trendRatio, estimatedDaysToDepletion: days, activeDays: forecast.activeDays, readingCount: forecast.validReadingCount, forecastConfidence: forecast.confidence };
+    alert.model = forecast.model;
+    alert.confidence = forecast.confidence;
+    alert.caveat = 'Forecast is an estimate, not a physical gauge reading or automatic stock adjustment. Verify tank level and delivery records before action.';
   }
   // Learn each branch's normal reconciliation variance from its own recent history.
   // Require at least seven historical samples plus the latest reconciliation.
@@ -114,16 +169,42 @@ export async function buildAlerts(req, stations, thresholds = DEFAULT_THRESHOLDS
       .sort((a, b) => String(a.reconciled_at).localeCompare(String(b.reconciled_at)));
     if (records.length < 31) continue;
     const current = records[records.length - 1];
-    const historical = records.slice(0, -1).slice(-180).map(row => ({
-      id: row.id,
-      features: reconciliationFeatures(row)
-    }));
-    const model = trainReconciliationIsolationForest(historical, {
-      minimumSamples: 30,
-      treeCount: 64,
-      sampleSize: 128,
-      seed: st.id
-    });
+    const eligibleHistory = records.slice(0, -1).filter(row => { const outcome = feedbackByReconciliation.get(row.id)?.outcome; return !outcome || outcome === 'normal_operation'; });
+    const historical = eligibleHistory.slice(-180).map(row => ({ id: row.id, features: reconciliationFeatures(row) }));
+    const trainingFingerprint = createHash('sha256').update(historical.map(row => `${row.id}:${row.features.join(',')}`).join('|')).digest('hex');
+    const registry = await req.supabase.from('operational_ml_model_runs').select('id,training_fingerprint,model_state').eq('station_id', st.id).eq('model_key', 'reconciliation_isolation_forest').maybeSingle();
+    if (registry.error) throw registry.error;
+    let model = null;
+    const savedState = registry.data?.model_state;
+    const reusableModel = registry.data?.training_fingerprint === trainingFingerprint && savedState && Array.isArray(savedState.trees) && savedState.trees.length > 0 && Array.isArray(savedState.medians) && savedState.medians.length === 5 && Array.isArray(savedState.robustScales) && savedState.robustScales.length === 5;
+    if (reusableModel) model = { ...savedState, trained: true };
+    else model = trainReconciliationIsolationForest(historical, { minimumSamples: 30, treeCount: 64, sampleSize: 128, seed: st.id });
+    if (!model.trained) continue;
+    const branchFeedback = [...feedbackByReconciliation.values()].filter(item => item.station_id === st.id);
+    const feedbackCounts = Object.fromEntries(['normal_operation', 'confirmed_discrepancy', 'data_entry_error', 'control_breach', 'insufficient_evidence'].map(outcome => [outcome, branchFeedback.filter(item => item.outcome === outcome).length]));
+    const reviewedFeedbackCount = feedbackCounts.normal_operation + feedbackCounts.confirmed_discrepancy + feedbackCounts.data_entry_error + feedbackCounts.control_breach;
+    let modelRunId = registry.data?.id || null;
+    if (!reusableModel) {
+      const modelRun = await req.supabase.from('operational_ml_model_runs').upsert({
+        company_id: st.company_id, station_id: st.id, model_key: 'reconciliation_isolation_forest', model_version: model.model,
+        training_fingerprint: trainingFingerprint,
+        model_state: { model: model.model, trees: model.trees, medians: model.medians, robustScales: model.robustScales, threshold: model.threshold, sampleSize: model.sampleSize, sampleCount: model.sampleCount, treeCount: model.treeCount, empirical97_5: model.empirical97_5 },
+        sample_count: model.sampleCount, sample_size: model.sampleSize, tree_count: model.treeCount,
+        threshold: model.threshold, training_started_at: eligibleHistory[0]?.reconciled_at || null,
+        training_ended_at: eligibleHistory[eligibleHistory.length - 1]?.reconciled_at || null,
+        feature_schema: ['log_expected_sales', 'sales_variance_ratio', 'cash_variance_ratio', 'dominant_payment_mix_ratio', 'collection_ratio'],
+        diagnostics: { feedbackExcluded: records.slice(0, -1).filter(row => { const outcome = feedbackByReconciliation.get(row.id)?.outcome; return Boolean(outcome && outcome !== 'normal_operation'); }).length, feedbackCounts, reviewedFeedbackCount, alertFalsePositiveCount: feedbackCounts.normal_operation, alertFalsePositiveRate: reviewedFeedbackCount ? Number((feedbackCounts.normal_operation / reviewedFeedbackCount).toFixed(4)) : null, empirical97_5: model.empirical97_5, reusedExistingModel: false, trainingMethod: 'branch_isolated_persisted_model_retrain_when_history_changes' },
+        updated_at: new Date().toISOString()
+      }, { onConflict: 'station_id,model_key' }).select('id').single();
+      if (modelRun.error) throw modelRun.error;
+      modelRunId = modelRun.data?.id || null;
+    } else if (modelRunId) {
+      const refreshedDiagnostics = await req.supabase.from('operational_ml_model_runs').update({
+        diagnostics: { ...(registry.data?.diagnostics || {}), feedbackCounts, reviewedFeedbackCount, alertFalsePositiveCount: feedbackCounts.normal_operation, alertFalsePositiveRate: reviewedFeedbackCount ? Number((feedbackCounts.normal_operation / reviewedFeedbackCount).toFixed(4)) : null },
+        updated_at: new Date().toISOString()
+      }).eq('id', modelRunId);
+      if (refreshedDiagnostics.error) throw refreshedDiagnostics.error;
+    }
     const scored = scoreReconciliationAnomaly(model, current);
     if (!scored.detected) continue;
     const variance = Number(current.sales_variance || 0);
@@ -142,6 +223,7 @@ export async function buildAlerts(req, stations, thresholds = DEFAULT_THRESHOLDS
     ];
     alert.evidence = {
       reconciliationId: current.id,
+      modelRunId,
       reconciledAt: current.reconciled_at,
       expectedSales: Number(current.expected_sales),
       collectedTotal: Number(current.collected_total),
@@ -158,6 +240,8 @@ export async function buildAlerts(req, stations, thresholds = DEFAULT_THRESHOLDS
       }
     };
     alert.model = scored.model;
+    alert.feedbackRequired = true;
+    alert.feedbackOutcomes = ['normal_operation', 'confirmed_discrepancy', 'data_entry_error', 'control_breach', 'insufficient_evidence'];
     alert.confidence = 'branch_specific_unsupervised_outlier';
     alert.caveat = `Model compares ${scored.sampleCount} earlier completed reconciliations. The recorded variance is ₦${currencyVariance}; verify source evidence before action.`;
   }
@@ -176,7 +260,7 @@ export default function alertRoutes() {
         req.supabase.from('station_members').select('role,status').eq('station_id', stationId).eq('user_id', req.user.id).maybeSingle(),
       ]);
       if (ce) throw ce; if (se) throw se;
-      const owner = ['COMPANY_OWNER', 'COMPANY_ADMIN'].includes(cm?.role) && cm?.status === 'active';
+      const owner = ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR'].includes(cm?.role) && cm?.status === 'active';
       const manager = sm?.role === 'STATION_MANAGER' && sm?.status === 'active';
       if (!owner && !manager) return { error: { status: 403, code: 'FORBIDDEN', message: 'Only a company owner, director, or assigned branch manager can manage alert preferences.' } };
       return { companyId: sq.data.company_id, station: sq.data, owner, manager, stationId };
@@ -316,7 +400,7 @@ export default function alertRoutes() {
           req.supabase.from('station_members').select('role,status').eq('station_id', stationId).eq('user_id', req.user.id).maybeSingle(),
         ]);
         if (ce) throw ce; if (se) throw se;
-        const owner = ['COMPANY_OWNER', 'COMPANY_ADMIN'].includes(cm?.role) && cm?.status === 'active';
+        const owner = ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR'].includes(cm?.role) && cm?.status === 'active';
         const manager = sm?.role === 'STATION_MANAGER' && sm?.status === 'active';
         if (!owner && !manager) return fail(res, 403, 'FORBIDDEN', 'Only a company owner, director, or assigned branch manager can view management alerts.');
         stations = [sq.data];
@@ -336,6 +420,30 @@ export default function alertRoutes() {
       const alerts = await buildAlerts(req, stations, thresholds);
       res.json({ data: { generatedAt: new Date().toISOString(), scope: stationId ? 'branch' : 'company', branchCount: stations.length, summary: { critical: alerts.filter(a => a.severity === 'critical').length, warning: alerts.filter(a => a.severity === 'warning').length, info: alerts.filter(a => a.severity === 'info').length, total: alerts.length }, alerts, thresholds, note: 'Alerts are operational signals based on recorded data, not proof of fraud or a final accounting determination. Sales-to-collection comparisons do not account for payment timing or every reversal scenario.' } });
     } catch (e) { next(e); }
+  });
+  r.post('/intelligence/feedback', async (req, res, next) => {
+    const parsed = mlFeedbackSchema.safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Enter a valid investigation outcome.');
+    try {
+      const { stationId, reconciliationId, outcome, note } = parsed.data;
+      const stationResult = await req.supabase.from('stations').select('id,name,company_id').eq('id', stationId).maybeSingle();
+      if (stationResult.error) throw stationResult.error;
+      if (!stationResult.data) return fail(res, 404, 'NOT_FOUND', 'Branch not found.');
+      const [{ data: companyMember, error: companyError }, { data: stationMember, error: stationError }] = await Promise.all([
+        req.supabase.from('company_members').select('role,status').eq('company_id', stationResult.data.company_id).eq('user_id', req.user.id).maybeSingle(),
+        req.supabase.from('station_members').select('role,status').eq('station_id', stationId).eq('user_id', req.user.id).maybeSingle()
+      ]);
+      if (companyError) throw companyError; if (stationError) throw stationError;
+      const isOwner = ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR'].includes(companyMember?.role) && companyMember?.status === 'active';
+      const isManager = stationMember?.role === 'STATION_MANAGER' && stationMember?.status === 'active';
+      if (!isOwner && !isManager) return fail(res, 403, 'FORBIDDEN', 'Only the company owner/director or assigned branch manager can submit intelligence investigation outcomes.');
+      const reconciliation = await req.supabase.from('station_shift_reconciliations').select('id,station_id').eq('id', reconciliationId).eq('station_id', stationId).maybeSingle();
+      if (reconciliation.error) throw reconciliation.error;
+      if (!reconciliation.data) return fail(res, 404, 'RECONCILIATION_NOT_FOUND', 'The source reconciliation was not found in this branch.');
+      const saved = await req.supabase.rpc('record_operational_ml_feedback', { p_company_id: stationResult.data.company_id, p_station_id: stationId, p_reconciliation_id: reconciliationId, p_outcome: outcome, p_note: note || null, p_reviewed_by: req.user.id });
+      if (saved.error) throw saved.error;
+      return res.status(201).json({ data: { feedback: saved.data, message: 'Investigation outcome recorded. Future branch model training will use this outcome; it does not change or approve the underlying operational record.' } });
+    } catch (error) { next(error); }
   });
   return r;
 }

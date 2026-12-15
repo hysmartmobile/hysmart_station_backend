@@ -22,7 +22,7 @@ test('v2.16 escalates missing or rejected daily closes to branch managers only',
 
 test('v2.16 routes submitted close review reminders to company owners and leaves approved closes alone', async () => {
   const worker = await read('src/workers/notification-delivery.js');
-  assert.match(worker, /in\('role', \['COMPANY_OWNER', 'COMPANY_ADMIN'\]\)\.eq\('status', 'active'\)/);
+  assert.match(worker, /in\('role', \['COMPANY_OWNER', 'COMPANY_ADMIN'(?:, 'COMPANY_DIRECTOR')?\]\)\.eq\('status', 'active'\)/);
   assert.match(worker, /daily_close_owner_review_pending/);
   assert.match(worker, /ownersByCompany\.get\(station\.company_id\)/);
   assert.match(worker, /else \{\s+continue;/);

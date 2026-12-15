@@ -12,7 +12,7 @@ const mask = (value) => String(value || '').replace(/^(.{1,2}).*(@.*)$/, '$1***$
 
 
 async function syncInAppAndCriticalEmails() {
-  const owners = await supabase.from('company_members').select('user_id,company_id').in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN']).eq('status', 'active');
+  const owners = await supabase.from('company_members').select('user_id,company_id').in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR']).eq('status', 'active');
   if (owners.error) throw owners.error;
   const managers = await supabase.from('station_members').select('user_id,station_id').eq('role', 'STATION_MANAGER').eq('status', 'active');
   if (managers.error) throw managers.error;
@@ -133,7 +133,7 @@ async function queueDailyCloseReminders() {
   const businessDate = previousBusinessDate();
   const [stationsQ, ownersQ, managersQ, prefsQ] = await Promise.all([
     supabase.from('stations').select('id,name,company_id').order('name'),
-    supabase.from('company_members').select('user_id,company_id').in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN']).eq('status', 'active'),
+    supabase.from('company_members').select('user_id,company_id').in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR']).eq('status', 'active'),
     supabase.from('station_members').select('user_id,station_id').eq('role', 'STATION_MANAGER').eq('status', 'active'),
     supabase.from('notification_delivery_preferences').select('company_id,station_id,recipient,enabled,daily_summary').eq('channel', 'email').eq('enabled', true).eq('daily_summary', true),
   ]);

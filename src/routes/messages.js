@@ -16,7 +16,7 @@ export default function messageRoutes() {
 
   async function senderScope(req) {
     const [ownerQ, memberQ] = await Promise.all([
-      req.supabase.from('company_members').select('company_id,role').eq('user_id', req.user.id).eq('status', 'active').in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN']),
+      req.supabase.from('company_members').select('company_id,role').eq('user_id', req.user.id).eq('status', 'active').in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR']),
       req.supabase.from('station_members').select('station_id,role').eq('user_id', req.user.id).eq('status', 'active'),
     ]);
     if (ownerQ.error) throw ownerQ.error;

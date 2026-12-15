@@ -6,6 +6,56 @@ const config = getConfig();
 const supabase = createSupabase(config);
 if (!supabase) throw new Error('Supabase service configuration is required for anomaly escalation.');
 
+async function runGroupEscalations(now) {
+  let seeded = 0;
+  let linkOffset = 0;
+  // Paginate active links so large petroleum groups are not silently skipped.
+  while (true) {
+    const linksQ = await supabase.from('petroleum_group_companies')
+      .select('group_id,company_id').eq('status','active')
+      .order('group_id',{ascending:true}).order('company_id',{ascending:true})
+      .range(linkOffset,linkOffset+499);
+    if (linksQ.error) throw linksQ.error;
+    const links = linksQ.data || [];
+    for (const link of links) {
+      const [policyQ,groupQ,subscriptionQ] = await Promise.all([
+        supabase.from('petroleum_group_alert_policies').select('enabled,minimum_severity,escalation_delays_minutes').eq('group_id',link.group_id).maybeSingle(),
+        supabase.from('petroleum_groups').select('status').eq('id',link.group_id).maybeSingle(),
+        supabase.from('petroleum_group_subscriptions').select('status,current_period_end').eq('group_id',link.group_id).maybeSingle(),
+      ]);
+      for (const q of [policyQ,groupQ,subscriptionQ]) if(q.error) throw q.error;
+      const policy=policyQ.data||{enabled:true,minimum_severity:'warning',escalation_delays_minutes:[60,240,1440]};
+      if (!policy.enabled || groupQ.data?.status!=='active' || subscriptionQ.data?.status!=='active' || !subscriptionQ.data?.current_period_end || new Date(subscriptionQ.data.current_period_end)<=now) continue;
+      const severityRank={info:0,warning:1,critical:2};
+      const threshold=severityRank[policy.minimum_severity]??1;
+      let caseOffset=0;
+      while(true){
+        const casesQ=await supabase.from('operational_anomaly_cases')
+          .select('id,company_id,station_id,severity,first_seen_at')
+          .eq('company_id',link.company_id).in('status',['open','acknowledged'])
+          .order('first_seen_at',{ascending:true}).range(caseOffset,caseOffset+499);
+        if(casesQ.error)throw casesQ.error;
+        const eligible=(casesQ.data||[]).filter(item=>(severityRank[item.severity]??0)>=threshold);
+        if(eligible.length){
+          const initialDelay=policy.escalation_delays_minutes?.[0]||60;
+          const seedRows=eligible.map(item=>({group_id:link.group_id,anomaly_case_id:item.id,company_id:item.company_id,station_id:item.station_id,escalation_level:0,next_escalation_at:new Date(new Date(item.first_seen_at).getTime()+initialDelay*60000).toISOString()}));
+          const seededQ=await supabase.from('petroleum_group_anomaly_escalations').upsert(seedRows,{onConflict:'group_id,anomaly_case_id',ignoreDuplicates:true});
+          if(seededQ.error)throw seededQ.error;
+          seeded+=seedRows.length;
+        }
+        if((casesQ.data||[]).length<500)break;
+        caseOffset+=500;
+      }
+    }
+    if(links.length<500)break;
+    linkOffset+=500;
+  }
+  // Clock advancement, inbox insertion and audit commit in one PostgreSQL transaction.
+  const processed=await supabase.rpc('process_petroleum_group_anomaly_escalations',{p_now:now.toISOString(),p_limit:500});
+  if(processed.error)throw processed.error;
+  return {seeded,scanned:Number(processed.data?.scanned||0),escalated:Number(processed.data?.escalated||0)};
+}
+
 async function run() {
   const now = new Date();
   const dueQ = await supabase.from('operational_anomaly_cases')
@@ -26,7 +76,7 @@ async function run() {
     if (update.error) throw update.error;
     if (!update.data) continue; // Another worker handled this case.
     const [ownersQ, managersQ, stationQ] = await Promise.all([
-      supabase.from('company_members').select('user_id').eq('company_id', item.company_id).in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN']).eq('status', 'active'),
+      supabase.from('company_members').select('user_id').eq('company_id', item.company_id).in('role', ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR']).eq('status', 'active'),
       supabase.from('station_members').select('user_id').eq('station_id', item.station_id).eq('role', 'STATION_MANAGER').eq('status', 'active'),
       supabase.from('stations').select('name').eq('id', item.station_id).maybeSingle(),
     ]);
@@ -60,7 +110,8 @@ async function run() {
     if (audit.error) throw audit.error;
     escalated++;
   }
-  process.stdout.write(JSON.stringify({ scanned: dueQ.data?.length || 0, escalated, ranAt: now.toISOString() }) + '\n');
+  const groupResult = await runGroupEscalations(now);
+  process.stdout.write(JSON.stringify({ scanned: dueQ.data?.length || 0, escalated, groupSeeded:groupResult.seeded, groupSeeded:groupResult.seeded, groupScanned:groupResult.scanned, groupEscalated:groupResult.escalated, ranAt: now.toISOString() }) + '\n');
 }
 
 run().catch(error => { console.error('[anomaly-escalation] failed', error.message || error); process.exitCode = 1; });

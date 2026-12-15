@@ -17,15 +17,15 @@ test('company currency is persisted in schema and bootstrap RPC', async () => {
 
 test('only owner may change currency and change is locked after first station', async () => {
   const route = await read('src/routes/companies.js');
-  assert.match(route, /in\('role', \['COMPANY_OWNER','COMPANY_ADMIN'\]\)/);
+  assert.match(route, /in\('role', \['COMPANY_OWNER','COMPANY_ADMIN'(?:,'COMPANY_DIRECTOR')?\]\)/);
   assert.match(route, /CURRENCY_LOCKED/);
   assert.match(route, /from\('stations'\)\.select\('id'\)/);
 });
 
 test('frontend exposes currency selection and formats company money dynamically', async () => {
-  const setup = await read('../hysmart station_frontend/src/pages/CompanySetupPage.jsx').catch(async () => read('../hysmart station_frontend/src/pages/CompanySetupPage.jsx'));
-  const settings = await read('../hysmart station_frontend/src/pages/CompanySettingsPage.jsx').catch(async () => read('../hysmart station_frontend/src/pages/CompanySettingsPage.jsx'));
-  const util = await read('../hysmart station_frontend/src/lib/currency.js').catch(async () => read('../hysmart station_frontend/src/lib/currency.js'));
+  const setup = await read('../station_pwa/src/pages/CompanySetupPage.jsx').catch(async () => read('../station_pwa/src/pages/CompanySetupPage.jsx'));
+  const settings = await read('../station_pwa/src/pages/CompanySettingsPage.jsx').catch(async () => read('../station_pwa/src/pages/CompanySettingsPage.jsx'));
+  const util = await read('../station_pwa/src/lib/currency.js').catch(async () => read('../station_pwa/src/lib/currency.js'));
   assert.match(setup, /company-currency/);
   assert.match(settings, /Save company currency/);
   assert.match(util, /Intl\.NumberFormat/);

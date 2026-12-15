@@ -37,7 +37,7 @@ async function stationAccess(req, stationId) {
     req.supabase.from('station_members').select('role,status').eq('station_id', stationId).eq('user_id', req.user.id).maybeSingle(),
   ]);
   if (cmError) throw cmError; if (smError) throw smError;
-  const leadership = ['COMPANY_OWNER', 'COMPANY_ADMIN'].includes(companyMember?.role) && companyMember?.status === 'active';
+  const leadership = ['COMPANY_OWNER', 'COMPANY_ADMIN', 'COMPANY_DIRECTOR'].includes(companyMember?.role) && companyMember?.status === 'active';
   const manager = stationMember?.role === 'STATION_MANAGER' && stationMember?.status === 'active';
   const attendant = stationMember?.role === 'ATTENDANT' && stationMember?.status === 'active';
   return { station, leadership, manager, attendant, canManage: leadership || manager, canView: leadership || manager || attendant };

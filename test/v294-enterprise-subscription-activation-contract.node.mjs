@@ -66,12 +66,11 @@ test('Paystack activation remains restricted to Starter and Multi with company-f
 test('Creator API protects and validates quote-based Enterprise activation', () => {
   assert.match(creator, /isActiveCreatorAdmin\(req\.supabase,req\.user\.id\)/);
   assert.match(creator, /r\.post\('\/subscriptions\/enterprise\/activate'/);
-  assert.match(creator, /companyId:uuid/);
-  assert.match(creator, /quoteReference:z\.string\(\)\.trim\(\)\.min\(4\)\.max\(120\)/);
-  assert.match(creator, /amountNaira:z\.number\(\)\.int\(\)\.positive\(\)/);
-  assert.match(creator, /branchLimit:z\.number\(\)\.int\(\)\.min\(6\)/);
+  assert.match(creator, /const enterpriseActivationSchema=z\.object\(\{quoteId:uuid\}\)\.strict\(\)/);
+  assert.match(creator, /p_quote_id:p\.data\.quoteId/);
+  assert.match(creator, /activate_accepted_enterprise_quote/);
   assert.match(creator, /\.strict\(\)/);
-  assert.match(creator, /activate_enterprise_subscription_from_quote/);
+  assert.doesNotMatch(creator, /activate_enterprise_subscription_from_quote/);
   assert.match(creator, /p_actor_user_id:req\.user\.id/);
 });
 
@@ -126,9 +125,10 @@ test('Enterprise activation requires the exact verified payment and stores its i
 
 test('Creator API exposes protected payment verification and blocks activation without verification', () => {
   assert.match(creator, /r\.post\('\/subscriptions\/enterprise\/payments\/verify'/);
-  assert.match(creator, /record_enterprise_payment_verification/);
-  assert.match(creator, /paymentMethod:z\.enum\(\['bank_transfer','cash','card','other'\]\)/);
-  assert.match(creator, /paidAt:z\.string\(\)\.datetime\(\{offset:true\}\)/);
+  assert.match(creator, /const enterpriseSubmissionIdSchema=z\.object\(\{submissionId:uuid\}\)\.strict\(\)/);
+  assert.match(creator, /evidenceNote:z\.string\(\)\.trim\(\)\.max\(1000\)\.optional\(\)/);
+  assert.match(creator, /verify_enterprise_payment_submission/);
+  assert.match(creator, /p_submission_id:p\.data\.submissionId/);
   assert.match(creator, /p_actor_user_id:req\.user\.id/);
   assert.match(creator, /ENTERPRISE_PAYMENT_VERIFICATION_ALREADY_EXISTS/);
   assert.match(creator, /ENTERPRISE_PAYMENT_NOT_VERIFIED/);

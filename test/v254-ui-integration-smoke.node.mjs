@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(testDir, '../..');
-const frontend = path.join(root, 'All  PROJECTS FOLDER CONTAINER', 'Hysmart-build', 'station_pwa');
+const frontend = path.join(root, 'station_pwa');
 const backend = path.join(root, 'hysmart_station_backend');
 const read = (p) => readFile(p, 'utf8');
 
