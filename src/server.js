@@ -47,6 +47,7 @@ async function start() {
   }
 
   server = createServer(app);
+  server.appRuntimeProtection = app.locals.runtimeProtection;
   server.headersTimeout = 60_000;
   server.requestTimeout = 120_000;
   server.keepAliveTimeout = 5_000;
@@ -102,6 +103,9 @@ async function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
   log('info', 'Graceful shutdown started', { reason });
+  // Stop accepting new API work before closing sockets. Readiness turns false.
+  // app is attached below after startup; optional chaining keeps startup failures safe.
+  server?.appRuntimeProtection?.beginDrain();
 
   if (!server?.listening) return;
 

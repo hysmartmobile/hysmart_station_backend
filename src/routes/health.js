@@ -6,12 +6,14 @@ export default function healthRoutes(config, supabase) {
     data: {
       status: 'ok',
       service: 'hysmart-station-api',
-      version: config.version || '2.40.0',
+      version: config.version || '2.45.16',
       environment: config.nodeEnv,
       checks: { api: 'ok', supabaseConfigured: Boolean(supabase) },
     },
   }));
   r.get('/ready', async (_req, res) => {
+    const runtime = res.app.locals.runtimeProtection;
+    if (runtime && !runtime.isReady()) return res.status(503).json({ data: { status: 'not_ready', checks: { runtime: runtime.snapshot().draining ? 'draining' : 'at_capacity' } } });
     if (!supabase) return res.status(503).json({ data: { status: 'not_ready', checks: { supabase: 'not_configured' } } });
     try {
       // Cheap connectivity/readiness probe; never expose project keys or database details.

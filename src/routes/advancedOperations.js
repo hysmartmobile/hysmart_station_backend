@@ -22,7 +22,7 @@ async function access(req, stationId) {
 }
 
 async function audit(req, scope, action, entityType, entityId, metadata = {}) {
-  const q = await req.supabase.from('audit_events').insert({ company_id: scope.station.company_id, station_id: scope.station.id, actor_user_id: req.user.id, action, entity_type: entityType, entity_id: String(entityId), metadata });
+  const q = await req.supabase.from('audit_events').insert({ company_id: scope.station.company_id, station_id: scope.station.id, actor_user_id: req.user.id, action, entity_type: entityType, entity_id: String(entityId), metadata: { ...metadata, actor_role: scope.owner ? 'COMPANY_LEADERSHIP' : scope.manager ? 'STATION_MANAGER' : scope.attendant ? 'ATTENDANT' : 'UNKNOWN', branch_name: scope.station.name, submission_category: entityType } });
   if (q.error) throw q.error;
 }
 

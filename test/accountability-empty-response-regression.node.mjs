@@ -12,5 +12,5 @@ test('accountability frontend normalizes every collection before filtering',()=>
  }
 });
 test('empty accountability response returns every collection and safe flags',()=>{
- for(const fragment of ['stations:[],staff:[],companyLeaders:[],transactions:[],truncated:false','isAttendant:false','canResolve:!!leaderQ.data']) assert.ok(backend.includes(fragment), `missing response field: ${fragment}`);
+ for(const fragment of ['stations:[],staff:[],companyLeaders:[],transactions:[],truncated:false','isAttendant:false','canResolve:leaderCompanyIds.length>0']) assert.ok(backend.includes(fragment), `missing response field: ${fragment}`);
 });

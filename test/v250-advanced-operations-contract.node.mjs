@@ -68,5 +68,5 @@ test('escalation worker and PWA safety rules are present', () => {
   assert.match(worker, /ANOMALY_CASE_ESCALATED/);
   assert.match(sw, /const privatePrefixes = \[[\s\S]*?['"]\/api['"][\s\S]*?\]/);
   assert.match(sw, /path === prefix \|\| path\.startsWith\(`\$\{prefix\}\/`\)/);
-  assert.match(sw, /const CACHE_VERSION = 'v2\.27\.1'/);
+  assert.match(sw, /const CACHE_VERSION = 'v2\.45\.25'/);
 });

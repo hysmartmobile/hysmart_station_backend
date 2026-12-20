@@ -60,6 +60,7 @@ const openShiftSchema = z.object({
     .number()
     .min(0)
     .max(100000000),
+  idempotencyKey: uuid.optional(),
 });
 
 const closeShiftSchema = z.object({
@@ -69,6 +70,7 @@ const closeShiftSchema = z.object({
     .min(0)
     .max(1000000000),
   notes: z.string().max(1000).optional(),
+  idempotencyKey: uuid.optional(),
 });
 
 function fail(res, status, code, message) {
@@ -210,7 +212,7 @@ async function audit(
       action,
       entity_type: type,
       entity_id: String(id),
-      metadata,
+      metadata: { ...metadata, actor_role: a.owner ? 'COMPANY_LEADERSHIP' : a.manager ? 'STATION_MANAGER' : a.attendant ? 'ATTENDANT' : 'UNKNOWN', branch_name: a.station.name, submission_category: type },
     });
 
   if (error) {
@@ -956,29 +958,27 @@ export default function controlsRoutes() {
           );
         }
 
-        const result = await req.supabase
-          .from('station_cash_shifts')
-          .insert({
-            station_id:
-              parsed.data.stationId,
-
-            cashier_user_id:
-              parsed.data.cashierUserId,
-
-            opened_by:
-              req.user.id,
-
-            opening_float:
-              parsed.data.openingFloat,
-          })
-          .select('*')
-          .single();
+        const result = parsed.data.idempotencyKey
+          ? await req.supabase.rpc('open_station_cash_shift_idempotent', {
+              p_station_id: parsed.data.stationId,
+              p_cashier_user_id: parsed.data.cashierUserId,
+              p_opened_by: req.user.id,
+              p_opening_float: parsed.data.openingFloat,
+              p_idempotency_key: parsed.data.idempotencyKey,
+              p_request_fingerprint: { cashierUserId: parsed.data.cashierUserId, openingFloat: parsed.data.openingFloat },
+            }).then(q => ({ ...q, data: q.data }))
+          : await req.supabase.from('station_cash_shifts').insert({
+              station_id: parsed.data.stationId,
+              cashier_user_id: parsed.data.cashierUserId,
+              opened_by: req.user.id,
+              opening_float: parsed.data.openingFloat,
+            }).select('*').single();
 
         if (result.error) {
-          if (
-            String(result.error.code) ===
-            '23505'
-          ) {
+          if (String(result.error.message || '').includes('IDEMPOTENCY_KEY_REUSED')) {
+            return fail(res, 409, 'IDEMPOTENCY_KEY_REUSED', 'This shift request key was already used for different details. Refresh the branch ledger before submitting a new operation.');
+          }
+          if (String(result.error.message || '').includes('SHIFT_ALREADY_OPEN') || String(result.error.code) === '23505') {
             return fail(
               res,
               409,
@@ -990,7 +990,7 @@ export default function controlsRoutes() {
           throw result.error;
         }
 
-        await audit(
+        if (!result.data?._idempotentReplay) await audit(
           req,
           a,
           'CASH_SHIFT_OPENED',
@@ -1117,25 +1117,31 @@ export default function controlsRoutes() {
           return fail(res, 409, 'METER_APPROVAL_PENDING', 'This shift has opening or closing meter readings awaiting manager approval. Resolve every pending reading before closing the shift.');
         }
 
-        const result =
-          await req.supabase.rpc(
-            'close_station_cash_shift',
-            {
+        const result = parsed.data.idempotencyKey
+          ? await req.supabase.rpc('close_station_cash_shift_idempotent', {
               p_shift_id: id.data,
               p_closed_by: req.user.id,
-              p_counted_cash:
-                parsed.data.countedCash,
-              p_note:
-                parsed.data.notes ||
-                null,
-            }
-          );
+              p_counted_cash: parsed.data.countedCash,
+              p_note: parsed.data.notes || null,
+              p_idempotency_key: parsed.data.idempotencyKey,
+              p_station_id: parsed.data.stationId,
+              p_request_fingerprint: { shiftId: id.data, countedCash: parsed.data.countedCash, notes: parsed.data.notes || null },
+            })
+          : await req.supabase.rpc('close_station_cash_shift', {
+              p_shift_id: id.data,
+              p_closed_by: req.user.id,
+              p_counted_cash: parsed.data.countedCash,
+              p_note: parsed.data.notes || null,
+            });
 
         if (result.error) {
           const message = String(
             result.error.message || ''
           );
 
+          if (message.includes('IDEMPOTENCY_KEY_REUSED')) {
+            return fail(res, 409, 'IDEMPOTENCY_KEY_REUSED', 'This shift request key was already used for different details. Refresh the shift ledger before submitting a new operation.');
+          }
           if (
             message.includes(
               'SHIFT_ALREADY_CLOSED'
@@ -1152,7 +1158,7 @@ export default function controlsRoutes() {
           throw result.error;
         }
 
-        await audit(
+        if (!result.data?._idempotentReplay) await audit(
           req,
           a,
           'CASH_SHIFT_CLOSED',

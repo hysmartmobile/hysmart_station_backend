@@ -81,7 +81,7 @@ export default function attendanceRoutes() {
         if (q.error.code === '23505') return fail(res, 409, 'SHIFT_ALREADY_OPEN', 'You already have an open attendance shift at this station.');
         throw q.error;
       }
-      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: 'ATTENDANCE_CLOCK_IN', entity_type: 'attendance_record', entity_id: q.data.id });
+      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: 'ATTENDANCE_CLOCK_IN', entity_type: 'attendance_record', entity_id: q.data.id, metadata: { actor_role: a.manager ? 'STATION_MANAGER' : 'ATTENDANT', branch_name: a.station.name, submission_category: 'attendance' } });
       return res.status(201).json({ data: q.data });
     } catch (e) { return next(e); }
   });
@@ -98,7 +98,7 @@ export default function attendanceRoutes() {
         .select('id,station_id,user_id,clock_in_at,clock_out_at,status,approval_status').maybeSingle();
       if (q.error) throw q.error;
       if (!q.data) return fail(res, 409, 'NO_OPEN_SHIFT', 'There is no open attendance shift to clock out from.');
-      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: 'ATTENDANCE_SUBMITTED_FOR_MANAGER_REVIEW', entity_type: 'attendance_record', entity_id: q.data.id });
+      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: 'ATTENDANCE_SUBMITTED_FOR_MANAGER_REVIEW', entity_type: 'attendance_record', entity_id: q.data.id, metadata: { actor_role: a.manager ? 'STATION_MANAGER' : 'ATTENDANT', branch_name: a.station.name, submission_category: 'attendance' } });
       let notificationQueued = false;
       const targetMembership = await req.supabase.from('station_members').select('role').eq('station_id', a.station.id).eq('user_id', req.user.id).eq('status', 'active').maybeSingle();
       if (!targetMembership.error && targetMembership.data) {
@@ -150,7 +150,7 @@ export default function attendanceRoutes() {
         if (m.includes('REJECTION_REASON_REQUIRED')) return fail(res, 400, 'REJECTION_REASON_REQUIRED', 'Enter a reason when rejecting attendance.');
         throw result.error;
       }
-      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: p.data.approve ? 'ATTENDANCE_APPROVED' : 'ATTENDANCE_REJECTED', entity_type: 'attendance_record', entity_id: req.params.id, metadata: { note: p.data.note || null } });
+      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: p.data.approve ? 'ATTENDANCE_APPROVED' : 'ATTENDANCE_REJECTED', entity_type: 'attendance_record', entity_id: req.params.id, metadata: { actor_role: a.owner ? 'COMPANY_LEADERSHIP' : a.manager ? 'STATION_MANAGER' : 'UNKNOWN', branch_name: a.station.name, submission_category: 'attendance_review', note: p.data.note || null } });
       return res.json({ data: result.data });
     } catch (e) { return next(e); }
   });
@@ -170,7 +170,7 @@ export default function attendanceRoutes() {
       if (existing.data.approval_status !== 'rejected') return fail(res, 409, 'ATTENDANCE_NOT_REJECTED', 'Only rejected attendance can be corrected and resubmitted.');
       const updated = await req.supabase.from('attendance_records').update({ clock_in_at: p.data.clockInAt, clock_out_at: p.data.clockOutAt, approval_status: 'pending', status: 'closed', reviewed_by: null, reviewed_at: null, review_note: null, correction_note: p.data.note }).eq('id', req.params.id).eq('station_id', p.data.stationId).eq('user_id', req.user.id).select('id,station_id,user_id,clock_in_at,clock_out_at,status,approval_status,correction_note').single();
       if (updated.error) throw updated.error;
-      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: 'ATTENDANCE_CORRECTED_AND_RESUBMITTED', entity_type: 'attendance_record', entity_id: req.params.id, metadata: { note: p.data.note } });
+      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: 'ATTENDANCE_CORRECTED_AND_RESUBMITTED', entity_type: 'attendance_record', entity_id: req.params.id, metadata: { actor_role: a.manager ? 'STATION_MANAGER' : 'ATTENDANT', branch_name: a.station.name, submission_category: 'attendance', note: p.data.note } });
       const targetMembership = await req.supabase.from('station_members').select('role').eq('station_id', a.station.id).eq('user_id', req.user.id).eq('status', 'active').maybeSingle();
       let reviewerIds = [];
       if (!targetMembership.error && targetMembership.data?.role === 'ATTENDANT') {

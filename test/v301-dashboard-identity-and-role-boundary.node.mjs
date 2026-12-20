@@ -10,7 +10,7 @@ test('dashboard identity displays user name, company role, company and branch lo
   const me = read('src/routes/me.js');
   const overview = read('../station_pwa/src/pages/OverviewPage.jsx');
   assert.match(me, /displayName:/);
-  assert.match(me, /companies\(id,name,currency\)/);
+  assert.match(me, /companies\(id,name,currency,trial_started_at,trial_ends_at\)/);
   assert.match(me, /company_name=/);
   assert.match(overview, /Company Director/);
   assert.match(overview, /Branch Manager/);

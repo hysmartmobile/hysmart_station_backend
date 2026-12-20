@@ -137,6 +137,178 @@ export default function companyRoutes() {
     } catch (e) { next(e); }
   });
 
+  // Company-wide branch manager directory and attendance aggregates.
+  // Full profile details are resolved server-side and only returned to active company leaders.
+  r.get('/manager-oversight', async (req, res, next) => {
+    try {
+      const leader = await companyLeadership(req);
+      if (!leader) return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Company owner or director access is required for manager oversight.' } });
+
+      const today = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit',
+      }).format(new Date());
+      const from = typeof req.query.from === 'string' ? req.query.from : today;
+      const to = typeof req.query.to === 'string' ? req.query.to : today;
+      if (!validDateRange(from, to)) return res.status(400).json({ error: { code: 'INVALID_DATE_RANGE', message: 'Choose valid dates covering no more than 366 days.' } });
+
+      const stationResult = await req.supabase.from('stations')
+        .select('id,name,address,status').eq('company_id', leader.company_id).order('name').limit(500);
+      if (stationResult.error) throw stationResult.error;
+      const stations = stationResult.data || [];
+      const stationIds = stations.map(station => station.id);
+      const [membershipResult, attendanceResult] = stationIds.length ? await Promise.all([
+        req.supabase.from('station_members').select('station_id,user_id,role,status,created_at')
+          .in('station_id', stationIds).eq('status', 'active').in('role', ['STATION_MANAGER','ATTENDANT']).limit(5000),
+        req.supabase.rpc('get_company_manager_attendance_summary', { p_actor_user_id: req.user.id, p_from: from, p_to: to }),
+      ]) : [{ data: [], error: null }, { data: [], error: null }];
+      if (membershipResult.error) throw membershipResult.error;
+      if (attendanceResult.error) throw attendanceResult.error;
+      const memberships = membershipResult.data || [];
+      const userIds = [...new Set(memberships.filter(member => member.role === 'STATION_MANAGER').map(member => member.user_id))];
+      const userProfiles = new Map();
+      // Bound concurrency to avoid overwhelming Auth Admin on larger workspaces.
+      for (let i = 0; i < userIds.length; i += 5) {
+        const chunk = userIds.slice(i, i + 5);
+        const profiles = await Promise.all(chunk.map(async userId => {
+          try {
+            const result = await req.supabase.auth.admin.getUserById(userId);
+            return [userId, result.error ? null : result.data?.user || null];
+          } catch { return [userId, null]; }
+        }));
+        for (const [userId, profile] of profiles) userProfiles.set(userId, profile);
+      }
+
+      const attendanceByStation = new Map((attendanceResult.data || []).map(row => [row.station_id, row]));
+      const branches = stations.map(station => {
+        const branchMembers = memberships.filter(member => member.station_id === station.id);
+        const managers = branchMembers.filter(member => member.role === 'STATION_MANAGER').map(member => {
+          const profile = userProfiles.get(member.user_id);
+          const metadata = profile?.user_metadata || {};
+          const fullName = metadata.full_name || metadata.name || metadata.display_name || null;
+          return {
+            userId: member.user_id,
+            fullName: typeof fullName === 'string' && fullName.trim() ? fullName.trim() : null,
+            email: profile?.email || null,
+            phone: profile?.phone || null,
+            role: member.role,
+            status: member.status,
+            assignedAt: member.created_at,
+          };
+        });
+        const attendance = attendanceByStation.get(station.id) || {};
+        return {
+          stationId: station.id,
+          branchName: station.name,
+          location: station.address || null,
+          status: station.status,
+          managers,
+          managerCount: managers.length,
+          attendantCount: branchMembers.filter(member => member.role === 'ATTENDANT').length,
+          attendance: {
+            records: Number(attendance.attendance_records || 0),
+            openShifts: Number(attendance.open_shifts || 0),
+            pendingReview: Number(attendance.pending_review || 0),
+            attendantPendingReview: Number(attendance.attendant_pending_review || 0),
+            approved: Number(attendance.approved_records || 0),
+            rejected: Number(attendance.rejected_records || 0),
+            managerRecords: Number(attendance.manager_attendance_records || 0),
+          },
+        };
+      });
+
+      return res.json({ data: {
+        generatedAt: new Date().toISOString(),
+        companyId: leader.company_id,
+        dateRange: { from, to, timeZone: 'Africa/Lagos' },
+        branches,
+        totals: {
+          branches: branches.length,
+          managers: branches.reduce((total, branch) => total + branch.managerCount, 0),
+          unassignedBranches: branches.filter(branch => branch.managerCount === 0).length,
+          attendanceRecords: branches.reduce((total, branch) => total + branch.attendance.records, 0),
+          pendingReview: branches.reduce((total, branch) => total + branch.attendance.pendingReview, 0),
+        },
+      } });
+    } catch (e) { next(e); }
+  });
+
+  // Paginated attendance drill-down. The branch must belong to the caller's company.
+  r.get('/manager-oversight/:stationId/attendance', async (req, res, next) => {
+    try {
+      const leader = await companyLeadership(req);
+      if (!leader) return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Company owner or director access is required for company attendance.' } });
+      if (!z.string().uuid().safeParse(req.params.stationId).success) return res.status(400).json({ error: { code: 'INVALID_STATION', message: 'Select a valid branch.' } });
+
+      const today = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit',
+      }).format(new Date());
+      const from = typeof req.query.from === 'string' ? req.query.from : today;
+      const to = typeof req.query.to === 'string' ? req.query.to : today;
+      if (!validDateRange(from, to)) return res.status(400).json({ error: { code: 'INVALID_DATE_RANGE', message: 'Choose valid dates covering no more than 366 days.' } });
+
+      const page = Math.max(1, Math.min(100000, Number.parseInt(req.query.page, 10) || 1));
+      const limit = Math.max(10, Math.min(100, Number.parseInt(req.query.limit, 10) || 25));
+      const stationResult = await req.supabase.from('stations').select('id,name,address').eq('id', req.params.stationId).eq('company_id', leader.company_id).maybeSingle();
+      if (stationResult.error) throw stationResult.error;
+      if (!stationResult.data) return res.status(404).json({ error: { code: 'BRANCH_NOT_FOUND', message: 'The selected branch was not found in your company.' } });
+
+      const start = `${from}T00:00:00.000+01:00`;
+      const end = new Date(new Date(`${to}T00:00:00.000+01:00`).getTime() + 86400000).toISOString();
+      const membershipResult = await req.supabase.from('station_members')
+        .select('user_id,role,status').eq('station_id', req.params.stationId);
+      if (membershipResult.error) throw membershipResult.error;
+      const requestedStaffUserId = typeof req.query.userId === 'string' ? req.query.userId : null;
+      if (requestedStaffUserId && !z.string().uuid().safeParse(requestedStaffUserId).success) return res.status(400).json({ error: { code: 'INVALID_STAFF', message: 'Select a valid staff member.' } });
+      if (requestedStaffUserId) {
+        const targetManager = (membershipResult.data || []).find(member => member.user_id === requestedStaffUserId && member.role === 'STATION_MANAGER' && member.status === 'active');
+        if (!targetManager) return res.status(403).json({ error: { code: 'MANAGER_NOT_ASSIGNED', message: 'The selected user is not an active manager of this branch.' } });
+      }
+      let attendanceQuery = req.supabase.from('attendance_records')
+        .select('id,station_id,user_id,clock_in_at,clock_out_at,status,approval_status,reviewed_by,reviewed_at,review_note,correction_note,notes,created_at', { count: 'exact' })
+        .eq('station_id', req.params.stationId).gte('clock_in_at', start).lt('clock_in_at', end);
+      if (requestedStaffUserId) attendanceQuery = attendanceQuery.eq('user_id', requestedStaffUserId);
+      const attendanceResult = await attendanceQuery.order('clock_in_at', { ascending: false }).range((page - 1) * limit, (page * limit) - 1);
+      if (attendanceResult.error) throw attendanceResult.error;
+      const membershipByUser = new Map((membershipResult.data || []).map(member => [member.user_id, member]));
+      const profileIds = [...new Set([...(attendanceResult.data || []).map(row => row.user_id), ...(attendanceResult.data || []).map(row => row.reviewed_by).filter(Boolean)])];
+      const profiles = new Map();
+      for (let i = 0; i < profileIds.length; i += 5) {
+        const chunk = profileIds.slice(i, i + 5);
+        const values = await Promise.all(chunk.map(async userId => {
+          try {
+            const result = await req.supabase.auth.admin.getUserById(userId);
+            return [userId, result.error ? null : result.data?.user || null];
+          } catch { return [userId, null]; }
+        }));
+        for (const [userId, profile] of values) profiles.set(userId, profile);
+      }
+      const nameFor = userId => {
+        const profile = profiles.get(userId);
+        const metadata = profile?.user_metadata || {};
+        const name = metadata.full_name || metadata.name || metadata.display_name;
+        return typeof name === 'string' && name.trim() ? name.trim() : null;
+      };
+      const records = (attendanceResult.data || []).map(row => {
+        const membership = membershipByUser.get(row.user_id);
+        return {
+          ...row,
+          staffName: nameFor(row.user_id),
+          staffRole: membership?.role || 'FORMER_OR_UNASSIGNED',
+          membershipStatus: membership?.status || 'inactive_or_missing',
+          reviewerName: row.reviewed_by ? nameFor(row.reviewed_by) : null,
+        };
+      });
+      const total = Number(attendanceResult.count || 0);
+      return res.json({ data: {
+        branch: stationResult.data,
+        dateRange: { from, to, timeZone: 'Africa/Lagos' },
+        records,
+        filter: { staffUserId: requestedStaffUserId },
+        pagination: { page, limit, total, pageCount: Math.ceil(total / limit) },
+      } });
+    } catch (e) { next(e); }
+  });
+
   r.get('/dashboard-summary', async (req, res, next) => {
     try {
       const result = await req.supabase.rpc(
@@ -185,13 +357,11 @@ export default function companyRoutes() {
       const stations = stationResult.data || [];
       const stationIds = stations.map(item => item.id);
       if (!stationIds.length) {
-        return res.json({ data: { generatedAt: new Date().toISOString(), counts: { deliveries: 0, fuelPrices: 0, litreMeters: 0, kgMeters: 0, litreStockAdjustments: 0, kgStockAdjustments: 0, total: 0 }, approvals: [] } });
+        return res.json({ data: { generatedAt: new Date().toISOString(), counts: { deliveries: 0, fuelPrices: 0, litreStockAdjustments: 0, kgStockAdjustments: 0, total: 0 }, approvals: [] } });
       }
       const specs = [
         ['deliveries', req.supabase.from('tank_delivery_gauge_reviews').select('id,station_id,tank_id,delivery_id,unit_of_measure,expected_stock_units,measured_stock_units,variance_units,measurement_method,submitted_at,submission_notes').in('station_id', stationIds).eq('status','pending').order('submitted_at',{ascending:false}).limit(1000)],
         ['fuelPrices', req.supabase.from('fuel_price_change_requests').select('id,station_id,product_id,previous_price_per_unit,proposed_price_per_unit,unit_of_measure,reason,submitted_at,submitted_by').in('station_id', stationIds).eq('status','pending').order('submitted_at',{ascending:false}).limit(1000)],
-        ['litreMeters', req.supabase.from('nozzle_meter_readings').select('id,station_id,nozzle_id,previous_meter_litres,current_meter_litres,litres_sold,price_per_litre,expected_amount,recorded_at,recorded_by,notes').in('station_id', stationIds).eq('status','pending').order('recorded_at',{ascending:false}).limit(1000)],
-        ['kgMeters', req.supabase.from('kg_nozzle_meter_readings').select('id,station_id,nozzle_id,previous_meter_kg,current_meter_kg,kg_sold,price_per_kg,expected_amount,recorded_at,recorded_by,notes').in('station_id', stationIds).eq('status','pending').order('recorded_at',{ascending:false}).limit(1000)],
         ['litreStockAdjustments', req.supabase.from('stock_adjustment_requests').select('id,station_id,tank_id,quantity_delta_litres,reason,reference,requested_at,requested_by').in('station_id', stationIds).eq('status','pending').order('requested_at',{ascending:false}).limit(1000)],
         ['kgStockAdjustments', req.supabase.from('kg_stock_adjustment_requests').select('id,station_id,tank_id,quantity_delta_kg,reason,reference,requested_at,requested_by').in('station_id', stationIds).eq('status','pending').order('requested_at',{ascending:false}).limit(1000)]
       ];
@@ -208,38 +378,31 @@ export default function companyRoutes() {
         ...raw.kgStockAdjustments.map(x => x.tank_id)
       ])];
       const productIds = [...new Set(raw.fuelPrices.map(x => x.product_id))];
-      const nozzleIds = [...new Set([...raw.litreMeters, ...raw.kgMeters].map(x => x.nozzle_id))];
-      const [deliveryResult, tankResult, productResult, nozzleResult] = await Promise.all([
+      const [deliveryResult, tankResult, productResult] = await Promise.all([
         deliveryIds.length ? req.supabase.from('tank_deliveries').select('id,supplier_name,delivery_reference,quantity_units,quantity_litres,unit_cost_per_unit,unit_cost_per_litre,delivered_at').in('id', deliveryIds) : Promise.resolve({data:[],error:null}),
         tankIds.length ? req.supabase.from('station_tanks').select('id,name,unit_of_measure').in('id', tankIds) : Promise.resolve({data:[],error:null}),
-        productIds.length ? req.supabase.from('fuel_products').select('id,name').in('id', productIds) : Promise.resolve({data:[],error:null}),
-        nozzleIds.length ? req.supabase.from('pump_nozzles').select('id,name,product_id').in('id', nozzleIds) : Promise.resolve({data:[],error:null})
+        productIds.length ? req.supabase.from('fuel_products').select('id,name').in('id', productIds) : Promise.resolve({data:[],error:null})
       ]);
-      for (const result of [deliveryResult,tankResult,productResult,nozzleResult]) if (result.error) throw result.error;
+      for (const result of [deliveryResult,tankResult,productResult]) if (result.error) throw result.error;
       const stationById = new Map(stations.map(x => [x.id,x.name]));
       const deliveryById = new Map((deliveryResult.data||[]).map(x => [x.id,x]));
       const tankById = new Map((tankResult.data||[]).map(x => [x.id,x.name]));
       const productById = new Map((productResult.data||[]).map(x => [x.id,x.name]));
-      const nozzleById = new Map((nozzleResult.data||[]).map(x => [x.id,x]));
       const decorate = (items, type, dateField) => items.map(item => ({
         ...item, type, branchName: stationById.get(item.station_id) || 'Branch',
         tankName: tankById.get(item.tank_id) || null,
-        productName: productById.get(item.product_id) || productById.get(nozzleById.get(item.nozzle_id)?.product_id) || null,
-        nozzleName: nozzleById.get(item.nozzle_id)?.name || null,
+        productName: productById.get(item.product_id) || null,
         submittedAt: item[dateField],
         ...(item.delivery_id ? { delivery: deliveryById.get(item.delivery_id) || null } : {})
       }));
       const approvals = [
         ...decorate(raw.deliveries,'delivery_gauge','submitted_at'),
         ...decorate(raw.fuelPrices,'fuel_price','submitted_at'),
-        ...decorate(raw.litreMeters,'litre_meter','recorded_at'),
-        ...decorate(raw.kgMeters,'kg_meter','recorded_at'),
         ...decorate(raw.litreStockAdjustments,'litre_stock_adjustment','requested_at'),
         ...decorate(raw.kgStockAdjustments,'kg_stock_adjustment','requested_at')
       ].sort((a,b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
       const counts = {
         deliveries: raw.deliveries.length, fuelPrices: raw.fuelPrices.length,
-        litreMeters: raw.litreMeters.length, kgMeters: raw.kgMeters.length,
         litreStockAdjustments: raw.litreStockAdjustments.length,
         kgStockAdjustments: raw.kgStockAdjustments.length, total: approvals.length
       };
@@ -727,7 +890,7 @@ export default function companyRoutes() {
         req.supabase.from('station_members').select('role,status').eq('station_id',p.data.stationId).eq('user_id',req.user.id).eq('status','active').eq('role','STATION_MANAGER').maybeSingle()
       ]);
       if(leaderQ.error)throw leaderQ.error;if(memberQ.error)throw memberQ.error;
-      if(!leaderQ.data&&!memberQ.data)return res.status(403).json({error:{code:'FORBIDDEN',message:'Only company leadership or the assigned branch manager can submit a branch expense.'}});
+      if(leaderQ.data||!memberQ.data)return res.status(403).json({error:{code:'BRANCH_MANAGER_SUBMISSION_REQUIRED',message:'Routine branch expenses must be submitted by the assigned Branch Manager. Company owners/directors review and approve independently.'}});
       const q=await req.supabase.from('operating_expenses').insert({company_id:stationQ.data.company_id,station_id:p.data.stationId,category:p.data.category,description:p.data.description,amount:p.data.amount,incurred_on:p.data.incurredOn,reference:p.data.reference,requested_by:req.user.id,status:'pending'}).select('*').single();
       if(q.error)throw q.error;
       res.status(201).json({data:q.data,message:'Expense submitted for independent review. It is excluded from profit and loss until approved.'});
@@ -749,6 +912,25 @@ export default function companyRoutes() {
       if(q.error)throw q.error;
       if(!q.data)return res.status(409).json({error:{code:'ALREADY_REVIEWED',message:'Expense status changed before this review could be saved.'}});
       res.json({data:q.data});
+    } catch(e) { next(e); }
+  });
+
+  r.post('/expenses/:id/pay', async (req, res, next) => {
+    try {
+      const p=z.object({paymentMethod:z.enum(['cash','bank_transfer','pos','other']),paymentReference:z.string().trim().min(3).max(120)}).safeParse(req.body);
+      if(!p.success)return res.status(400).json({error:{code:'VALIDATION_ERROR',message:'Provide a payment method and a valid bank, receipt or transaction reference.'}});
+      const leader=await companyLeadership(req);
+      if(!leader)return res.status(403).json({error:{code:'FORBIDDEN',message:'Only a company owner or director can verify branch expense payments.'}});
+      const existing=await req.supabase.from('operating_expenses').select('id,company_id,status,requested_by,payment_status').eq('id',req.params.id).eq('company_id',leader.company_id).maybeSingle();
+      if(existing.error)throw existing.error;
+      if(!existing.data)return res.status(404).json({error:{code:'NOT_FOUND',message:'Expense not found in this company.'}});
+      if(existing.data.status!=='approved')return res.status(409).json({error:{code:'EXPENSE_NOT_APPROVED',message:'Only approved branch expenses can be marked paid.'}});
+      if(existing.data.payment_status==='paid')return res.status(409).json({error:{code:'ALREADY_PAID',message:'This expense already has verified payment evidence.'}});
+      if(existing.data.requested_by===req.user.id)return res.status(409).json({error:{code:'EXPENSE_SUBMITTER_PAYMENT_REVIEW',message:'The expense submitter cannot independently verify its payment.'}});
+      const q=await req.supabase.from('operating_expenses').update({payment_status:'paid',paid_by:req.user.id,paid_at:new Date().toISOString(),payment_method:p.data.paymentMethod,payment_reference:p.data.paymentReference}).eq('id',req.params.id).eq('company_id',leader.company_id).eq('status','approved').eq('payment_status','unpaid').select('*').maybeSingle();
+      if(q.error)throw q.error;
+      if(!q.data)return res.status(409).json({error:{code:'ALREADY_PAID',message:'Expense payment state changed before verification completed.'}});
+      res.json({data:q.data,message:'Expense payment evidence recorded and audited.'});
     } catch(e) { next(e); }
   });
 
@@ -846,12 +1028,39 @@ export default function companyRoutes() {
       const paymentTotals = collections.reduce((acc,c)=>{acc[c.payment_method]=(acc[c.payment_method]||0)+Number(c.amount||0);acc.total+=Number(c.amount||0);return acc;},{cash:0,pos:0,bank_transfer:0,other:0,total:0});
       const reversals = [...(litreReversals||[]),...(kgReversals||[])].sort((a,b)=>new Date(a.created_at)-new Date(b.created_at));
       const reversalTotal = reversals.reduce((a,r)=>a+Number(r.amount||0),0);
+      const reversalByCollection = new Map();
+      for (const reversal of reversals) reversalByCollection.set(reversal.collection_id,(reversalByCollection.get(reversal.collection_id)||0)+Number(reversal.amount||0));
+      const cashierIds = [...new Set(shifts.map(shift=>shift.cashier_user_id).filter(Boolean))];
+      const cashierProfiles = new Map();
+      for (let i=0;i<cashierIds.length;i+=5) {
+        const chunk=cashierIds.slice(i,i+5);
+        const profiles=await Promise.all(chunk.map(async userId=>{
+          try { const result=await req.supabase.auth.admin.getUserById(userId); return [userId,result.error?null:result.data?.user||null]; }
+          catch { return [userId,null]; }
+        }));
+        for (const [userId,profile] of profiles) cashierProfiles.set(userId,profile);
+      }
+      const cashierName = userId => {
+        const metadata=cashierProfiles.get(userId)?.user_metadata||{};
+        const name=metadata.full_name||metadata.name||metadata.display_name;
+        return typeof name==='string'&&name.trim()?name.trim():null;
+      };
       const shiftReports = shifts.map(shift=>{
         const shiftReadings=readings.filter(x=>x.cash_shift_id===shift.id);
+        const approvedShiftReadings=shiftReadings.filter(x=>x.status==='approved');
         const shiftCollections=collections.filter(x=>x.cash_shift_id===shift.id);
         const rec=reconciliationByShift.get(shift.id)||null;
         const opening=openingRows.filter(x=>x.cash_shift_id===shift.id);
-        return {shiftId:shift.id,cashierUserId:shift.cashier_user_id,status:shift.status,openedAt:shift.opened_at,closedAt:shift.closed_at,openingFloat:Number(shift.opening_float||0),countedCash:shift.counted_cash==null?null:Number(shift.counted_cash),shiftVariance:shift.variance==null?null:Number(shift.variance),closeNotes:shift.close_notes,openMeters:opening.map(x=>({nozzleId:x.nozzle_id,nozzleName:nozzleById.get(x.nozzle_id)?.name||'Unknown nozzle',pumpName:pumpNames.get(nozzleById.get(x.nozzle_id)?.pump_id)||'—',unit:x.unit_of_measure,reading:Number(x.opening_meter),status:x.status,submittedAt:x.submitted_at,reviewedAt:x.reviewed_at})),meterReadings:shiftReadings.map(x=>({id:x.id,nozzleId:x.nozzle_id,nozzleName:nozzleById.get(x.nozzle_id)?.name||'Unknown nozzle',pumpName:pumpNames.get(nozzleById.get(x.nozzle_id)?.pump_id)||'—',unit:x.unit,openingMeter:x.previousMeter,closingMeter:x.currentMeter,quantitySold:x.quantity,expectedAmount:Number(x.expected_amount||0),status:x.status,recordedAt:x.recorded_at,recordedBy:x.recorded_by})),collections:shiftCollections.map(x=>({id:x.id,amount:Number(x.amount||0),method:x.payment_method,reference:x.reference,collectedAt:x.collected_at,collectedBy:x.collected_by,readingId:x.reading_id})),reconciliation:rec?{expectedSales:Number(rec.expected_sales||0),collectedTotal:Number(rec.collected_total||0),cashCollected:Number(rec.cash_collected||0),posCollected:Number(rec.pos_collected||0),bankTransferCollected:Number(rec.bank_transfer_collected||0),otherCollected:Number(rec.other_collected||0),salesVariance:Number(rec.sales_variance||0),cashVariance:Number(rec.cash_variance||0),status:rec.status,reconciledAt:rec.reconciled_at,handoverNote:rec.handover_note||rec.notes||null}:null};
+        const liveExpected=approvedShiftReadings.reduce((sum,row)=>sum+Number(row.expected_amount||0),0);
+        const liveCollections=shiftCollections.reduce((sum,row)=>sum+Number(row.amount||0)-(reversalByCollection.get(row.id)||0),0);
+        const hasLedger=approvedShiftReadings.length>0||shiftCollections.length>0;
+        const expectedSales=hasLedger?Number(liveExpected.toFixed(2)):Number(rec?.expected_sales||0);
+        const collectedTotal=hasLedger?Number(liveCollections.toFixed(2)):Number(rec?.collected_total||0);
+        const salesVariance=hasLedger?Number((collectedTotal-expectedSales).toFixed(2)):rec?Number(rec.sales_variance||0):null;
+        const cashVariance=shift.variance==null?(rec?Number(rec.cash_variance||0):null):Number(shift.variance);
+        const balanceStatus=hasLedger?(Math.abs(Number(salesVariance||0))<0.01?(rec?'balanced':'provisional_balanced'):Number(salesVariance||0)<0?'short':'over'):(rec?.status|| (shift.status==='open'?'in_progress':'awaiting_reconciliation'));
+        const cashierProfile=cashierProfiles.get(shift.cashier_user_id);
+        return {shiftId:shift.id,cashierUserId:shift.cashier_user_id,cashierName:cashierName(shift.cashier_user_id),cashierEmail:cashierProfile?.email||null,status:shift.status,openedAt:shift.opened_at,closedAt:shift.closed_at,openingFloat:Number(shift.opening_float||0),countedCash:shift.counted_cash==null?null:Number(shift.counted_cash),shiftVariance:shift.variance==null?null:Number(shift.variance),closeNotes:shift.close_notes,expectedSales,collectedTotal,salesVariance,cashVariance,balanceStatus,meterLitres:approvedShiftReadings.filter(x=>x.unit==='litre').reduce((sum,row)=>sum+Number(row.quantity||0),0),meterKg:approvedShiftReadings.filter(x=>x.unit==='kg').reduce((sum,row)=>sum+Number(row.quantity||0),0),pendingMeterReadings:shiftReadings.filter(x=>x.status==='pending').length,rejectedMeterReadings:shiftReadings.filter(x=>x.status==='rejected').length,openMeters:opening.map(x=>({nozzleId:x.nozzle_id,nozzleName:nozzleById.get(x.nozzle_id)?.name||'Unknown nozzle',pumpName:pumpNames.get(nozzleById.get(x.nozzle_id)?.pump_id)||'—',unit:x.unit_of_measure,reading:Number(x.opening_meter),status:x.status,submittedAt:x.submitted_at,reviewedAt:x.reviewed_at})),meterReadings:shiftReadings.map(x=>({id:x.id,nozzleId:x.nozzle_id,nozzleName:nozzleById.get(x.nozzle_id)?.name||'Unknown nozzle',pumpName:pumpNames.get(nozzleById.get(x.nozzle_id)?.pump_id)||'—',unit:x.unit,openingMeter:x.previousMeter,closingMeter:x.currentMeter,quantitySold:x.quantity,expectedAmount:Number(x.expected_amount||0),status:x.status,recordedAt:x.recorded_at,recordedBy:x.recorded_by})),collections:shiftCollections.map(x=>({id:x.id,amount:Number(x.amount||0),netAmount:Number((Number(x.amount||0)-(reversalByCollection.get(x.id)||0)).toFixed(2)),method:x.payment_method,reference:x.reference,collectedAt:x.collected_at,collectedBy:x.collected_by,readingId:x.reading_id})),reconciliation:rec?{expectedSales:Number(rec.expected_sales||0),collectedTotal:Number(rec.collected_total||0),cashCollected:Number(rec.cash_collected||0),posCollected:Number(rec.pos_collected||0),bankTransferCollected:Number(rec.bank_transfer_collected||0),otherCollected:Number(rec.other_collected||0),salesVariance:Number(rec.sales_variance||0),cashVariance:Number(rec.cash_variance||0),status:rec.status,reconciledAt:rec.reconciled_at,handoverNote:rec.handover_note||rec.notes||null}:null};
       });
       const approved = readings.filter(x=>x.status==='approved');
       const tankTotals = tankBalances.reduce((acc,t)=>{if(t.unit==='kg'){acc.remainingKg+=t.bookClosingStock;if(t.physicalGauge)acc.physicalGaugeKg+=t.physicalGauge.measuredStock;}else{acc.remainingLitres+=t.bookClosingStock;if(t.physicalGauge)acc.physicalGaugeLitres+=t.physicalGauge.measuredStock;}if(t.physicalGauge)acc.tanksWithPhysicalGauge+=1;return acc;},{remainingLitres:0,remainingKg:0,physicalGaugeLitres:0,physicalGaugeKg:0,tanksWithPhysicalGauge:0});
@@ -998,8 +1207,104 @@ export default function companyRoutes() {
         }
       }
 
+      // Build a second, transparent view from the underlying approved meter
+      // readings and collections. This lets the owner see each attendant's
+      // sales and current balance even before a manager has finalized the shift.
+      // Pending/rejected readings are counted for oversight but never included
+      // in official meter sales.
+      const ledgerByShift = new Map();
+      const addLedger = (shiftId) => {
+        if (!ledgerByShift.has(shiftId)) ledgerByShift.set(shiftId, {
+          gaugeExpectedSales: 0, gaugeLitres: 0, gaugeKg: 0,
+          approvedReadings: 0, pendingReadings: 0, rejectedReadings: 0,
+          grossCollections: 0, reversals: 0, netCollections: 0,
+        });
+        return ledgerByShift.get(shiftId);
+      };
+      const readingRows = [];
+      const collectionRows = [];
+      for (let i = 0; i < shiftIds.length; i += 500) {
+        const chunk = shiftIds.slice(i, i + 500);
+        const [litreReadings, kgReadings, litreCollections, kgCollections] = await Promise.all([
+          paged(() => req.supabase.from('nozzle_meter_readings')
+            .select('id,cash_shift_id,litres_sold,expected_amount,status,recorded_by')
+            .in('cash_shift_id', chunk), 'id'),
+          paged(() => req.supabase.from('kg_nozzle_meter_readings')
+            .select('id,cash_shift_id,kg_sold,expected_amount,status,recorded_by')
+            .in('cash_shift_id', chunk), 'id'),
+          paged(() => req.supabase.from('sales_collections')
+            .select('id,cash_shift_id,amount,collected_by,payment_method')
+            .in('cash_shift_id', chunk), 'id'),
+          paged(() => req.supabase.from('kg_sales_collections')
+            .select('id,cash_shift_id,amount,collected_by,payment_method')
+            .in('cash_shift_id', chunk), 'id'),
+        ]);
+        readingRows.push(...litreReadings, ...kgReadings);
+        collectionRows.push(...litreCollections, ...kgCollections);
+      }
+      const collectionIds = collectionRows.map((item) => item.id);
+      const collectionShiftIds = new Set(collectionRows.map((item) => item.cash_shift_id));
+      const reversalByCollection = new Map();
+      for (let i = 0; i < collectionIds.length; i += 500) {
+        const chunk = collectionIds.slice(i, i + 500);
+        if (!chunk.length) continue;
+        const [litreReversals, kgReversals] = await Promise.all([
+          paged(() => req.supabase.from('sales_collection_reversals')
+            .select('collection_id,amount').in('collection_id', chunk), 'collection_id'),
+          paged(() => req.supabase.from('kg_sales_collection_reversals')
+            .select('collection_id,amount').in('collection_id', chunk), 'collection_id'),
+        ]);
+        for (const reversal of [...litreReversals, ...kgReversals]) {
+          reversalByCollection.set(reversal.collection_id,
+            (reversalByCollection.get(reversal.collection_id) || 0) + Number(reversal.amount || 0));
+        }
+      }
+      for (const reading of readingRows) {
+        const ledger = addLedger(reading.cash_shift_id);
+        if (reading.status === 'approved') {
+          ledger.approvedReadings += 1;
+          ledger.gaugeExpectedSales += Number(reading.expected_amount || 0);
+          if (Object.hasOwn(reading, 'litres_sold')) ledger.gaugeLitres += Number(reading.litres_sold || 0);
+          if (Object.hasOwn(reading, 'kg_sold')) ledger.gaugeKg += Number(reading.kg_sold || 0);
+        } else if (reading.status === 'pending') ledger.pendingReadings += 1;
+        else if (reading.status === 'rejected') ledger.rejectedReadings += 1;
+      }
+      for (const collection of collectionRows) {
+        const ledger = addLedger(collection.cash_shift_id);
+        const amount = Number(collection.amount || 0);
+        ledger.grossCollections += amount;
+        ledger.reversals += reversalByCollection.get(collection.id) || 0;
+      }
+      for (const ledger of ledgerByShift.values()) {
+        ledger.netCollections = Number((ledger.grossCollections - ledger.reversals).toFixed(2));
+      }
+
+      const profileIds = [...new Set([
+        ...shiftRows.map((shift) => shift.cashier_user_id),
+        ...(managerCloseResult.data || []).map((item) => item.submitted_by),
+      ].filter(Boolean))];
+      const profileById = new Map();
+      for (let i = 0; i < profileIds.length; i += 5) {
+        const chunk = profileIds.slice(i, i + 5);
+        const profiles = await Promise.all(chunk.map(async (userId) => {
+          try {
+            const result = await req.supabase.auth.admin.getUserById(userId);
+            return [userId, result.error ? null : result.data?.user || null];
+          } catch { return [userId, null]; }
+        }));
+        for (const [userId, profile] of profiles) profileById.set(userId, profile);
+      }
+      const profileName = (userId) => {
+        const profile = profileById.get(userId);
+        const metadata = profile?.user_metadata || {};
+        const name = metadata.full_name || metadata.name || metadata.display_name;
+        return typeof name === 'string' && name.trim() ? name.trim() : null;
+      };
       const managerCloses = new Map(
-        (managerCloseResult.data || []).map((item) => [item.station_id, item])
+        (managerCloseResult.data || []).map((item) => [item.station_id, {
+          ...item,
+          submittedByName: profileName(item.submitted_by),
+        }])
       );
       // Rows are ordered newest-first. Keep the first row for each shift so
       // duplicate historical reconciliations cannot overwrite the latest one.
@@ -1013,31 +1318,58 @@ export default function companyRoutes() {
           .filter((shift) => shift.station_id === st.id)
           .map((shift) => {
             const reconciliation = recs.get(shift.id) || null;
-
-            const closingState =
-              shift.status === 'open'
-                ? 'open'
-                : reconciliation
-                  ? 'reconciled'
-                  : 'closed_unreconciled';
+            const ledger = ledgerByShift.get(shift.id) || {
+              gaugeExpectedSales: 0, gaugeLitres: 0, gaugeKg: 0,
+              approvedReadings: 0, pendingReadings: 0, rejectedReadings: 0,
+              grossCollections: 0, reversals: 0, netCollections: 0,
+            };
+            const hasLedger = ledger.approvedReadings > 0 || collectionShiftIds.has(shift.id);
+            // Live approved meter and net-collection rows are the current ledger.
+            // The saved reconciliation is retained as evidence, but it must not
+            // hide a later approved reversal or other legitimate ledger change.
+            const expectedSales = hasLedger
+              ? Number(ledger.gaugeExpectedSales.toFixed(2))
+              : reconciliation ? Number(reconciliation.expected_sales || 0) : 0;
+            const collections = hasLedger
+              ? Number(ledger.netCollections.toFixed(2))
+              : reconciliation ? Number(reconciliation.collected_total || 0) : 0;
+            const salesVariance = hasLedger
+              ? Number((collections - expectedSales).toFixed(2))
+              : reconciliation ? Number(reconciliation.sales_variance || 0) : null;
+            const cashVariance = shift.variance == null
+              ? reconciliation ? Number(reconciliation.cash_variance || 0) : null
+              : Number(shift.variance);
+            const closingState = shift.status === 'open'
+              ? 'open'
+              : reconciliation ? 'reconciled' : 'closed_unreconciled';
+            const cashierProfile = profileById.get(shift.cashier_user_id);
 
             return {
               shiftId: shift.id,
               cashierUserId: shift.cashier_user_id,
+              attendantName: profileName(shift.cashier_user_id),
+              attendantEmail: cashierProfile?.email || null,
               status: shift.status,
               openedAt: shift.opened_at,
               closedAt: shift.closed_at,
               openingFloat: Number(shift.opening_float || 0),
-              countedCash:
-                shift.counted_cash == null
-                  ? null
-                  : Number(shift.counted_cash),
-              shiftCashVariance:
-                shift.variance == null
-                  ? null
-                  : Number(shift.variance),
+              countedCash: shift.counted_cash == null ? null : Number(shift.counted_cash),
+              shiftCashVariance: shift.variance == null ? null : Number(shift.variance),
               closingState,
-
+              gaugeLitres: Number(ledger.gaugeLitres.toFixed(3)),
+              gaugeKg: Number(ledger.gaugeKg.toFixed(3)),
+              gaugeExpectedSales: Number(ledger.gaugeExpectedSales.toFixed(2)),
+              approvedMeterReadings: ledger.approvedReadings,
+              pendingMeterReadings: ledger.pendingReadings,
+              rejectedMeterReadings: ledger.rejectedReadings,
+              recordedCollections: Number(ledger.netCollections.toFixed(2)),
+              expectedSales,
+              collections,
+              salesVariance,
+              cashVariance,
+              balanceStatus: hasLedger
+                ? Math.abs(Number(salesVariance || 0)) < 0.01 ? (reconciliation ? 'balanced' : 'provisional_balanced') : Number(salesVariance || 0) < 0 ? 'short' : 'over'
+                : reconciliation?.status || (shift.status === 'open' ? 'in_progress' : 'awaiting_reconciliation'),
               reconciliation: reconciliation
                 ? {
                     id: reconciliation.id,
@@ -1063,13 +1395,69 @@ export default function companyRoutes() {
             };
           });
 
+        const attendantsById = new Map();
+        for (const shift of shifts) {
+          const key = shift.cashierUserId || `unassigned:${shift.shiftId}`;
+          if (!attendantsById.has(key)) attendantsById.set(key, {
+            userId: shift.cashierUserId,
+            name: shift.attendantName || (shift.cashierUserId ? `Attendant ${shift.cashierUserId.slice(0, 8)}` : 'Unassigned cashier'),
+            email: shift.attendantEmail || null,
+            shiftCount: 0, expectedSales: 0, collections: 0, salesVariance: 0,
+            cashVariance: 0, gaugeLitres: 0, gaugeKg: 0,
+            pendingMeterReadings: 0, rejectedMeterReadings: 0, shifts: [],
+          });
+          const attendant = attendantsById.get(key);
+          attendant.shiftCount += 1;
+          attendant.expectedSales += Number(shift.expectedSales || 0);
+          attendant.collections += Number(shift.collections || 0);
+          if (shift.salesVariance != null) attendant.salesVariance += Number(shift.salesVariance || 0);
+          if (shift.cashVariance != null) attendant.cashVariance += Number(shift.cashVariance || 0);
+          attendant.gaugeLitres += Number(shift.gaugeLitres || 0);
+          attendant.gaugeKg += Number(shift.gaugeKg || 0);
+          attendant.pendingMeterReadings += Number(shift.pendingMeterReadings || 0);
+          attendant.rejectedMeterReadings += Number(shift.rejectedMeterReadings || 0);
+          attendant.shifts.push({
+            shiftId: shift.shiftId, status: shift.status, closingState: shift.closingState,
+            expectedSales: shift.expectedSales, collections: shift.collections,
+            salesVariance: shift.salesVariance, cashVariance: shift.cashVariance,
+            gaugeLitres: shift.gaugeLitres, gaugeKg: shift.gaugeKg,
+          });
+        }
+        const attendantRows = [...attendantsById.values()].map((item) => ({
+          ...item,
+          expectedSales: Number(item.expectedSales.toFixed(2)),
+          collections: Number(item.collections.toFixed(2)),
+          salesVariance: Number(item.salesVariance.toFixed(2)),
+          cashVariance: Number(item.cashVariance.toFixed(2)),
+          gaugeLitres: Number(item.gaugeLitres.toFixed(3)),
+          gaugeKg: Number(item.gaugeKg.toFixed(3)),
+        }));
+        const branchExpectedSales = shifts.reduce((total, shift) => total + Number(shift.expectedSales || 0), 0);
+        const branchCollections = shifts.reduce((total, shift) => total + Number(shift.collections || 0), 0);
+        const branchSalesVariance = shifts.reduce((total, shift) => total + Number(shift.salesVariance || 0), 0);
+        const branchCashVariance = shifts.reduce((total, shift) => total + Number(shift.cashVariance || 0), 0);
+        const balancedShifts = shifts.filter((shift) => shift.reconciliation && Math.abs(Number(shift.salesVariance || 0)) < 0.01).length;
+        const shortShifts = shifts.filter((shift) => shift.reconciliation && Number(shift.salesVariance || 0) < -0.01).length;
+        const overShifts = shifts.filter((shift) => shift.reconciliation && Number(shift.salesVariance || 0) > 0.01).length;
+
         return {
           stationId: st.id,
           branch: st.name,
           address: st.address,
           status: st.status,
-          dailyCloseSubmission:
-            managerCloses.get(st.id) || null,
+          dailyCloseSubmission: managerCloses.get(st.id) || null,
+          attendants: attendantRows,
+          expectedSales: Number(branchExpectedSales.toFixed(2)),
+          collections: Number(branchCollections.toFixed(2)),
+          salesVariance: Number(branchSalesVariance.toFixed(2)),
+          cashVariance: Number(branchCashVariance.toFixed(2)),
+          gaugeLitres: Number(shifts.reduce((total, shift) => total + Number(shift.gaugeLitres || 0), 0).toFixed(3)),
+          gaugeKg: Number(shifts.reduce((total, shift) => total + Number(shift.gaugeKg || 0), 0).toFixed(3)),
+          balancedShifts,
+          shortShifts,
+          overShifts,
+          shiftsAwaitingReconciliation: shifts.filter((shift) => shift.closingState === 'closed_unreconciled').length,
+          pendingManagerReview: managerCloses.get(st.id)?.status === 'submitted' ? 1 : 0,
           shifts,
           shiftCount: shifts.length,
           openShifts: shifts.filter(
@@ -1082,30 +1470,6 @@ export default function companyRoutes() {
           reconciledShifts: shifts.filter(
             (shift) => shift.closingState === 'reconciled'
           ).length,
-          expectedSales: shifts.reduce(
-            (total, shift) =>
-              total +
-              (shift.reconciliation?.expectedSales || 0),
-            0
-          ),
-          collections: shifts.reduce(
-            (total, shift) =>
-              total +
-              (shift.reconciliation?.collections || 0),
-            0
-          ),
-          salesVariance: shifts.reduce(
-            (total, shift) =>
-              total +
-              (shift.reconciliation?.salesVariance || 0),
-            0
-          ),
-          cashVariance: shifts.reduce(
-            (total, shift) =>
-              total +
-              (shift.reconciliation?.cashVariance || 0),
-            0
-          ),
         };
       });
 
@@ -1119,6 +1483,13 @@ export default function companyRoutes() {
             'collections',
             'salesVariance',
             'cashVariance',
+            'gaugeLitres',
+            'gaugeKg',
+            'balancedShifts',
+            'shortShifts',
+            'overShifts',
+            'shiftsAwaitingReconciliation',
+            'pendingManagerReview',
           ]) {
             acc[key] += branch[key] || 0;
           }
@@ -1136,6 +1507,13 @@ export default function companyRoutes() {
           collections: 0,
           salesVariance: 0,
           cashVariance: 0,
+          gaugeLitres: 0,
+          gaugeKg: 0,
+          balancedShifts: 0,
+          shortShifts: 0,
+          overShifts: 0,
+          shiftsAwaitingReconciliation: 0,
+          pendingManagerReview: 0,
         }
       );
 
@@ -1149,7 +1527,7 @@ export default function companyRoutes() {
             ? ['The report reached the 100,000-shift safety cap. Narrow the date scope before relying on totals.']
             : [],
           note:
-            'Shifts are grouped by opening date. Open shifts are not finalized. A closed shift without a saved reconciliation is outstanding. Variances are review signals and require human investigation; this report does not automatically close shifts or post accounting entries.',
+            'Sales are based only on approved meter readings. Collections are net of recorded reversals. Per-attendant figures are grouped by assigned cashier shift. Open or unreconciled shifts are provisional and must not be treated as finalized. Variances are review signals and require human investigation; this report does not automatically close shifts or post accounting entries.',
         },
       });
     } catch (e) {
