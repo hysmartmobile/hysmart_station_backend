@@ -3,6 +3,35 @@ import { buildAlerts } from './alerts.js';
 
 function fail(res, status, code, message) { return res.status(status).json({ error: { code, message } }); }
 
+async function getAuthUsers(supabase, userIds) {
+  const ids = [...new Set(userIds.filter(Boolean))];
+  const users = new Map();
+
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = ids.slice(i, i + 5);
+    const results = await Promise.all(batch.map(async id => {
+      try {
+        const result = await supabase.auth.admin.getUserById(id);
+        if (result.error || !result.data?.user) return [id, null];
+
+        const user = result.data.user;
+        const metadata = user.user_metadata || {};
+
+        return [id, {
+          fullName: metadata.full_name || metadata.name ||
+            metadata.display_name || null
+        }];
+      } catch {
+        return [id, null];
+      }
+    }));
+
+    for (const [id, profile] of results) users.set(id, profile);
+  }
+
+  return users;
+}
+
 export default function notificationRoutes() {
   const r = Router();
 
@@ -88,10 +117,77 @@ export default function notificationRoutes() {
 
   r.get('/inbox', async (req, res, next) => {
     try {
-      const q = await req.supabase.from('notification_inbox').select('id,station_id,title,message,severity,notification_type,created_at,read_at,action_path,message_type,requires_acknowledgement,acknowledged_at').eq('user_id', req.user.id).order('created_at', { ascending: false }).limit(100);
+      const q = await req.supabase.from('notification_inbox')
+        .select('id,company_id,station_id,sender_user_id,title,message,severity,notification_type,created_at,read_at,action_path,message_type,requires_acknowledgement,acknowledged_at')
+        .eq('user_id', req.user.id)
+        .order('created_at', { ascending: false })
+        .limit(100);
+
       if (q.error) throw q.error;
+
       const items = q.data || [];
-      res.json({ data: { notifications: items, unreadCount: items.filter(n => !n.read_at).length } });
+      const directItems = items.filter(item =>
+        item.message_type === 'direct' && item.sender_user_id
+      );
+
+      const senderIds = [...new Set(directItems.map(item => item.sender_user_id))];
+      const companyIds = [...new Set(directItems.map(item => item.company_id).filter(Boolean))];
+      const stationIds = [...new Set(directItems.map(item => item.station_id).filter(Boolean))];
+
+      const [profiles, companyRolesQ, stationRolesQ] = await Promise.all([
+        getAuthUsers(req.supabase, senderIds),
+        senderIds.length && companyIds.length
+          ? req.supabase.from('company_members')
+              .select('user_id,company_id,role')
+              .in('user_id', senderIds)
+              .in('company_id', companyIds)
+              .eq('status', 'active')
+          : Promise.resolve({ data: [], error: null }),
+        senderIds.length && stationIds.length
+          ? req.supabase.from('station_members')
+              .select('user_id,station_id,role')
+              .in('user_id', senderIds)
+              .in('station_id', stationIds)
+              .eq('status', 'active')
+          : Promise.resolve({ data: [], error: null })
+      ]);
+
+      if (companyRolesQ.error) throw companyRolesQ.error;
+      if (stationRolesQ.error) throw stationRolesQ.error;
+
+      const companyRoleMap = new Map(
+        (companyRolesQ.data || []).map(row => [
+          `${row.user_id}:${row.company_id}`, row.role
+        ])
+      );
+      const stationRoleMap = new Map(
+        (stationRolesQ.data || []).map(row => [
+          `${row.user_id}:${row.station_id}`, row.role
+        ])
+      );
+
+      const notifications = items.map(item => {
+        if (item.message_type !== 'direct' || !item.sender_user_id) return item;
+
+        const senderRole = (item.station_id
+          ? stationRoleMap.get(`${item.sender_user_id}:${item.station_id}`)
+          : null) || companyRoleMap.get(`${item.sender_user_id}:${item.company_id}`) || null;
+
+        const { sender_user_id, company_id, ...visibleItem } = item;
+
+        return {
+          ...visibleItem,
+          senderName: profiles.get(sender_user_id)?.fullName || 'HySmart management',
+          senderRole
+        };
+      });
+
+      res.json({
+        data: {
+          notifications,
+          unreadCount: items.filter(item => !item.read_at).length
+        }
+      });
     } catch (e) { next(e); }
   });
 

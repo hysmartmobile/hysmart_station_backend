@@ -54,22 +54,50 @@ export function billingWebhookRoutes(config, supabase) {
           ? await supabase.from('group_enterprise_requests').select('requested_by').eq('id',quote.data.request_id).maybeSingle()
           : { data: null, error: null };
         if (requestOwner.error) throw requestOwner.error;
-        const matches = quote.data && quote.data.status === 'accepted'
-          && new Date(quote.data.expires_at).getTime() > Date.now()
-          && transaction.currency === 'NGN' && Number(transaction.amount) === Number(quote.data.amount_naira) * 100
+        const paidAtValue = transaction.paid_at || transaction.paidAt;
+        const paidAtMs = paidAtValue ? new Date(paidAtValue).getTime() : NaN;
+        const expiresAtMs = quote.data?.expires_at ? new Date(quote.data.expires_at).getTime() : NaN;
+        const matches = quote.data
+          && transaction.currency === 'NGN'
+          && Number(transaction.amount) === Number(quote.data.amount_naira) * 100
           && Number(groupPayment.data.amount_naira) === Number(quote.data.amount_naira)
           && transaction.metadata?.group_enterprise === true
+          && transaction.metadata?.billing_payer_type === 'parent_group'
           && String(transaction.metadata?.group_quote_id) === String(quote.data.id)
           && String(transaction.metadata?.request_id) === String(quote.data.request_id)
           && String(transaction.metadata?.submitted_by) === String(groupPayment.data.submitted_by)
           && requestOwner.data?.requested_by === groupPayment.data.submitted_by;
-        if (!matches) return res.status(400).json({error:'Group Enterprise Paystack metadata does not match the active accepted quotation and payment owner.'});
+        if (!matches) return res.status(400).json({error:'Group Enterprise Paystack metadata does not match the quotation and parent billing owner.'});
+
+        // A repeated, signed Paystack event must remain idempotent even after
+        // Platform Admin verification has changed the quote to paid.
         if (groupPayment.data.status === 'submitted' || groupPayment.data.status === 'verified') {
-          if (groupPayment.data.paystack_transaction_id && String(groupPayment.data.paystack_transaction_id) !== String(transaction.id)) return res.status(409).json({error:'A different Paystack transaction is already recorded for this payment reference.'});
+          if (!groupPayment.data.paystack_transaction_id || String(groupPayment.data.paystack_transaction_id) !== String(transaction.id))
+            return res.status(409).json({error:'A different or unrecorded Paystack transaction is already associated with this payment reference.'});
           return res.status(200).json({received:true,groupEnterprise:true,alreadyProcessed:true,awaitingPlatformAdminVerification:groupPayment.data.status !== 'verified'});
         }
         if (groupPayment.data.status !== 'pending') return res.status(200).json({received:true,groupEnterprise:true,ignored:true});
-        const saved = await supabase.from('group_enterprise_payment_submissions').update({status:'submitted',paystack_transaction_id:String(transaction.id),paid_at:transaction.paid_at||transaction.paidAt||new Date().toISOString()}).eq('id',groupPayment.data.id).eq('status','pending').select('id,status').maybeSingle();
+        if (quote.data.status !== 'accepted' || !Number.isFinite(paidAtMs) || !Number.isFinite(expiresAtMs) || paidAtMs > expiresAtMs) {
+          // Paystack may have charged the customer after the quote expired. Do
+          // not leave that charge in pending or allow it to settle the invoice.
+          // Preserve the provider transaction for Platform Admin reconciliation.
+          const rejected = await supabase.from('group_enterprise_payment_submissions')
+            .update({
+              status:'rejected',
+              paystack_transaction_id:String(transaction.id),
+              paid_at:Number.isFinite(paidAtMs)?new Date(paidAtMs).toISOString():null,
+              rejection_reason:'Paystack reported a successful charge outside the accepted quotation validity period. Manual refund/reconciliation is required.'
+            })
+            .eq('id',groupPayment.data.id).eq('status','pending')
+            .select('id,status').maybeSingle();
+          if (rejected.error) throw rejected.error;
+          return res.status(200).json({received:true,groupEnterprise:true,processed:!!rejected.data,rejected:true,requiresRefundReview:true});
+        }
+
+        const saved = await supabase.from('group_enterprise_payment_submissions')
+          .update({status:'submitted',paystack_transaction_id:String(transaction.id),paid_at:new Date(paidAtMs).toISOString()})
+          .eq('id',groupPayment.data.id).eq('status','pending')
+          .select('id,status').maybeSingle();
         if (saved.error) throw saved.error;
         return res.status(200).json({received:true,groupEnterprise:true,processed:!!saved.data,alreadyProcessed:!saved.data,awaitingPlatformAdminVerification:true});
       }

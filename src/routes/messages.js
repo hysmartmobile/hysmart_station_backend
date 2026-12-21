@@ -11,6 +11,36 @@ const messageSchema = z.object({
 });
 const fail = (res, status, code, message) => res.status(status).json({ error: { code, message } });
 
+async function getAuthUsers(supabase, userIds) {
+  const ids = [...new Set(userIds.filter(Boolean))];
+  const users = new Map();
+
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = ids.slice(i, i + 5);
+    const results = await Promise.all(batch.map(async id => {
+      try {
+        const result = await supabase.auth.admin.getUserById(id);
+        if (result.error || !result.data?.user) return [id, null];
+
+        const user = result.data.user;
+        const metadata = user.user_metadata || {};
+
+        return [id, {
+          fullName: metadata.full_name || metadata.name ||
+            metadata.display_name || null
+        }];
+      } catch {
+        return [id, null];
+      }
+    }));
+
+    for (const [id, profile] of results) users.set(id, profile);
+  }
+
+  return users;
+}
+
+
 export default function messageRoutes() {
   const r = Router();
 
@@ -64,7 +94,27 @@ export default function messageRoutes() {
       const result = await allowedRecipients(req, scope, targetStation);
       if (result.error) return fail(res, 403, 'FORBIDDEN', result.error);
       const stationById = new Map(scope.stations.map(s => [s.id, s.name]));
-      res.json({ data: { canSend: true, owner: scope.owner, stations: scope.stations, recipients: result.rows.filter(row => row.user_id !== req.user.id).map(row => ({ userId: row.user_id, role: row.role, stationId: row.station_id || null, stationName: row.station_id ? stationById.get(row.station_id) || 'Assigned branch' : 'Company' })) } });
+      const recipientRows = result.rows.filter(row => row.user_id !== req.user.id);
+      const profiles = await getAuthUsers(req.supabase, recipientRows.map(row => row.user_id));
+
+      const recipients = recipientRows.map(row => ({
+        userId: row.user_id,
+        fullName: profiles.get(row.user_id)?.fullName || null,
+        role: row.role,
+        stationId: row.station_id || null,
+        stationName: row.station_id
+          ? stationById.get(row.station_id) || 'Assigned branch'
+          : 'Company'
+      }));
+
+      res.json({
+        data: {
+          canSend: true,
+          owner: scope.owner,
+          stations: scope.stations,
+          recipients
+        }
+      });
     } catch (e) { next(e); }
   });
 
@@ -83,12 +133,65 @@ export default function messageRoutes() {
       }
       const q = await query;
       if (q.error) throw q.error;
+      const recipientIds = [...new Set((q.data || []).map(row => row.user_id))];
+
+      const [profiles, stationRolesQ, companyRolesQ] = await Promise.all([
+        getAuthUsers(req.supabase, recipientIds),
+        scope.stations.length
+          ? req.supabase.from('station_members')
+              .select('user_id,role,station_id')
+              .in('station_id', scope.stations.map(s => s.id))
+              .in('user_id', recipientIds)
+              .eq('status', 'active')
+          : Promise.resolve({ data: [], error: null }),
+        recipientIds.length
+          ? req.supabase.from('company_members')
+              .select('user_id,role')
+              .eq('company_id', scope.companyId)
+              .in('user_id', recipientIds)
+              .eq('status', 'active')
+          : Promise.resolve({ data: [], error: null })
+      ]);
+
+      if (stationRolesQ.error) throw stationRolesQ.error;
+      if (companyRolesQ.error) throw companyRolesQ.error;
+
+      const stationRoleMap = new Map();
+      for (const row of (stationRolesQ.data || [])) {
+        const key = `${row.user_id}:${row.station_id}`;
+        stationRoleMap.set(key, row.role);
+      }
+      const stationRolesByUser = new Map();
+      for (const row of (stationRolesQ.data || [])) {
+        if (!stationRolesByUser.has(row.user_id)) stationRolesByUser.set(row.user_id, []);
+        stationRolesByUser.get(row.user_id).push(row.role);
+      }
+      const companyRoleMap = new Map(
+        (companyRolesQ.data || []).map(row => [row.user_id, row.role])
+      );
+
       const stationNames = new Map(scope.stations.map(s => [s.id, s.name]));
       const grouped = new Map();
       for (const row of (q.data || [])) {
         const key = row.message_group_id || row.id;
         if (!grouped.has(key)) grouped.set(key, { id: key, title: row.title, stationId: row.station_id, stationName: row.station_id ? stationNames.get(row.station_id) || 'Assigned branch' : 'All company branches', sentAt: row.created_at, requiresAcknowledgement: Boolean(row.requires_acknowledgement), recipients: [] });
-        grouped.get(key).recipients.push({ userId: row.user_id, readAt: row.read_at, acknowledgedAt: row.acknowledged_at, status: row.read_at ? 'read' : 'unread', acknowledgementStatus: row.acknowledged_at ? 'acknowledged' : 'pending' });
+        const roles = row.station_id
+          ? [stationRoleMap.get(`${row.user_id}:${row.station_id}`)].filter(Boolean)
+          : [...new Set([
+              companyRoleMap.get(row.user_id),
+              ...(stationRolesByUser.get(row.user_id) || [])
+            ].filter(Boolean))];
+
+        grouped.get(key).recipients.push({
+          userId: row.user_id,
+          fullName: profiles.get(row.user_id)?.fullName || null,
+          role: roles[0] || null,
+          roles,
+          readAt: row.read_at,
+          acknowledgedAt: row.acknowledged_at,
+          status: row.read_at ? 'read' : 'unread',
+          acknowledgementStatus: row.acknowledged_at ? 'acknowledged' : 'pending'
+        });
       }
       const messages = [...grouped.values()].map(m => ({ ...m, recipientCount: m.recipients.length, readCount: m.recipients.filter(r => r.readAt).length, unreadCount: m.recipients.filter(r => !r.readAt).length, acknowledgedCount: m.recipients.filter(r => r.acknowledgedAt).length, pendingAcknowledgementCount: m.recipients.filter(r => !r.acknowledgedAt).length }));
       res.json({ data: { messages } });
@@ -117,6 +220,7 @@ export default function messageRoutes() {
         title: parsed.data.title, message: `From ${req.user.user_metadata?.full_name || req.user.email || 'HySmart management'}: ${parsed.data.message}`,
         severity: 'info', notification_type: 'direct_message', action_path: '/alerts',
         sender_user_id: req.user.id, message_type: 'direct',
+        requires_acknowledgement: parsed.data.requiresAcknowledgement,
       }));
       const inserted = await req.supabase.from('notification_inbox').insert(rows).select('id,user_id,title,message,station_id');
       if (inserted.error) throw inserted.error;

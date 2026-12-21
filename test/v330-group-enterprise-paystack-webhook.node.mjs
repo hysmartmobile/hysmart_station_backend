@@ -4,13 +4,15 @@ import { readFile } from 'node:fs/promises';
 
 const read = path => readFile(new URL(path, import.meta.url), 'utf8');
 
-test('Group Enterprise Paystack webhook authenticates signed events and validates complete quote ownership metadata', async () => {
+test('Group Enterprise Paystack webhook authenticates signed events and validates quote ownership metadata and provider paid time', async () => {
   const billing = await read('../src/routes/billing.js');
   assert.match(billing, /createHmac\('sha512', config\.paystackSecretKey\)/);
   assert.match(billing, /timingSafeEqual\(a, b\)/);
   for (const guard of [
-    "quote.data.status === 'accepted'",
-    'quote.data.expires_at',
+    "transaction.metadata?.billing_payer_type === 'parent_group'",
+    'paidAtMs > expiresAtMs',
+    'requiresRefundReview:true',
+    'Manual refund/reconciliation is required.',
     "transaction.currency === 'NGN'",
     'Number(transaction.amount) === Number(quote.data.amount_naira) * 100',
     'transaction.metadata?.group_enterprise === true',
@@ -24,7 +26,8 @@ test('Group Enterprise Paystack webhook authenticates signed events and validate
 test('Paystack webhook is idempotent and never activates Group Enterprise automatically', async () => {
   const billing = await read('../src/routes/billing.js');
   assert.match(billing, /groupPayment\.data\.status === 'submitted' \|\| groupPayment\.data\.status === 'verified'/);
-  assert.match(billing, /\.eq\('status','pending'\)\.select\('id,status'\)\.maybeSingle\(\)/);
+  assert.match(billing, /\.eq\('id',groupPayment\.data\.id\)\.eq\('status','pending'\)/);
+  assert.match(billing, /\.select\('id,status'\)\.maybeSingle\(\)/);
   assert.match(billing, /awaitingPlatformAdminVerification:true/);
   assert.doesNotMatch(billing, /activate_group_enterprise_quote/);
   const adminRoute = await read('../src/routes/groupEnterprise.js');
@@ -32,9 +35,10 @@ test('Paystack webhook is idempotent and never activates Group Enterprise automa
   assert.match(adminRoute, /status:p\.data\.decision/);
 });
 
-test('Browser-return Paystack verification applies the same accepted, unexpired quote gate', async () => {
+test('Browser-return Paystack verification applies the same accepted quote and provider paid-time gate', async () => {
   const route = await read('../src/routes/groupEnterprise.js');
-  assert.match(route, /quote\.data\.status!=='accepted'\|\|new Date\(quote\.data\.expires_at\)\.getTime\(\)<=Date\.now\(\)/);
+  assert.match(route, /quote\.data\.status!=='accepted'/);
+  assert.match(route, /providerPaidAtMs>quoteExpiresAtMs/);
   assert.match(route, /String\(tx\.metadata\?\.request_id\)!==String\(quote\.data\.request_id\)/);
   assert.match(route, /String\(tx\.metadata\?\.submitted_by\)!==String\(req\.user\.id\)/);
 });

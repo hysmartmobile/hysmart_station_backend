@@ -76,10 +76,36 @@ export default function groupEnterpriseRoutes(config, { fetchImpl = fetch } = {}
 
   r.get('/me', async (req,res,next) => {
     try {
-      const q = await req.supabase.from('petroleum_group_members').select('group_id,role,status,company_scope_ids,petroleum_groups(id,name,legal_name,status,created_at,billing_model),petroleum_group_subscriptions(status,amount_naira,company_limit,station_limit,current_period_start,current_period_end,billing_payer_type)')
+      const q = await req.supabase.from('petroleum_group_members')
+        .select('group_id,role,status,company_scope_ids,petroleum_groups(id,name,legal_name,status,created_at,billing_model)')
         .eq('user_id',req.user.id).eq('status','active');
       if(q.error) throw q.error;
-      return res.json({data:{groups:q.data||[]}});
+
+      const memberships = q.data || [];
+      const groupIds = [...new Set(memberships.map(m => m.group_id).filter(Boolean))];
+
+      let subscriptions = [];
+      if (groupIds.length) {
+        const subscriptionResult = await req.supabase
+          .from('petroleum_group_subscriptions')
+          .select('group_id,status,amount_naira,company_limit,station_limit,current_period_start,current_period_end,billing_payer_type')
+          .in('group_id', groupIds);
+
+        if (subscriptionResult.error) throw subscriptionResult.error;
+        subscriptions = subscriptionResult.data || [];
+      }
+
+      const subscriptionsByGroup = new Map(
+        subscriptions.map(subscription => [subscription.group_id, subscription])
+      );
+
+      const groups = memberships.map(member => ({
+        ...member,
+        petroleum_group_subscriptions:
+          subscriptionsByGroup.get(member.group_id) || null
+      }));
+
+      return res.json({data:{groups}});
     } catch(e){next(e);}
   });
 
@@ -93,7 +119,7 @@ export default function groupEnterpriseRoutes(config, { fetchImpl = fetch } = {}
         const qr=await req.supabase.from('group_enterprise_quotes').select('id,request_id,quote_reference,amount_naira,company_limit,station_limit,scope,payment_instructions,accepted_payment_methods,billing_period_months,onboarding_terms,support_terms,renewal_terms,expires_at,status,response_note,billing_payer_type,created_at,sent_at').in('request_id',ids).order('created_at',{ascending:false});
         if(qr.error)throw qr.error;quotes=qr.data||[];
         const qids=quotes.map(x=>x.id);
-        if(qids.length){const [pr,ir]=await Promise.all([req.supabase.from('group_enterprise_payment_submissions').select('id,quote_id,payment_method,amount_naira,payment_reference,paid_at,status,rejection_reason,created_at,reviewed_at').in('quote_id',qids).order('created_at',{ascending:false}),req.supabase.from('group_enterprise_invoices').select('id,quote_id,request_id,invoice_number,payer_name,billing_payer_type,currency,amount_naira,company_limit,station_limit,billing_period_months,description,status,issued_at,due_at,paid_at').in('quote_id',qids).order('issued_at',{ascending:false})]);if(pr.error)throw pr.error;if(ir.error)throw ir.error;payments=pr.data||[];invoices=ir.data||[];}
+        if(qids.length){const [pr,ir]=await Promise.all([req.supabase.from('group_enterprise_payment_submissions').select('id,quote_id,payment_method,amount_naira,payment_reference,paystack_reference,paid_at,status,rejection_reason,created_at,reviewed_at').in('quote_id',qids).order('created_at',{ascending:false}),req.supabase.from('group_enterprise_invoices').select('id,quote_id,request_id,invoice_number,payer_name,billing_payer_type,currency,amount_naira,company_limit,station_limit,billing_period_months,description,status,issued_at,due_at,paid_at').in('quote_id',qids).order('issued_at',{ascending:false})]);if(pr.error)throw pr.error;if(ir.error)throw ir.error;payments=pr.data||[];invoices=ir.data||[];}
       }
       return res.json({data:{requests:q.data||[],quotes,payments,invoices}});
     }catch(e){next(e);}
@@ -244,16 +270,28 @@ export default function groupEnterpriseRoutes(config, { fetchImpl = fetch } = {}
     const p=z.object({reference:z.string().trim().min(8).max(120)}).strict().safeParse(req.body);if(!p.success)return fail(res,400,'INVALID_PAYSTACK_REFERENCE','Provide the Paystack payment reference.');
     try{
       if(!config.paystackSecretKey)return fail(res,503,'PAYSTACK_NOT_CONFIGURED','Paystack is not configured for this deployment.');
-      const local=await req.supabase.from('group_enterprise_payment_submissions').select('id,quote_id,submitted_by,amount_naira,status').eq('paystack_reference',p.data.reference).maybeSingle();if(local.error)throw local.error;
+      const local=await req.supabase.from('group_enterprise_payment_submissions').select('id,quote_id,submitted_by,amount_naira,status,paystack_transaction_id').eq('paystack_reference',p.data.reference).maybeSingle();if(local.error)throw local.error;
       if(!local.data||local.data.submitted_by!==req.user.id)return fail(res,404,'GROUP_PAYMENT_NOT_FOUND','No payment with this reference belongs to your account.');
+      if(local.data.status==='verified')return res.json({data:{submission:{id:local.data.id,status:'verified'},verifiedByPaystack:true,awaitingPlatformAdminReview:false,alreadyProcessed:true}});
       if(!['pending','submitted'].includes(local.data.status))return fail(res,409,'GROUP_PAYMENT_NOT_VERIFIABLE','This payment is no longer awaiting provider verification.');
       const response=await fetchImpl(`https://api.paystack.co/transaction/verify/${encodeURIComponent(p.data.reference)}`,{headers:{Authorization:`Bearer ${config.paystackSecretKey}`} });const payload=await response.json().catch(()=>({}));
       if(!response.ok||payload.status!==true||payload.data?.status!=='success')return fail(res,409,'PAYSTACK_PAYMENT_NOT_SUCCESSFUL',payload.message||'Paystack has not confirmed a successful payment.');
-      const tx=payload.data;const quote=await req.supabase.from('group_enterprise_quotes').select('id,request_id,amount_naira,status,expires_at').eq('id',local.data.quote_id).single();if(quote.error)throw quote.error;
+      const tx=payload.data;
+      if(tx.id==null)return fail(res,409,'PAYSTACK_TRANSACTION_ID_MISSING','Paystack did not return a transaction ID. Contact support before retrying.');
+      if(local.data.status==='submitted'&&(!local.data.paystack_transaction_id||String(local.data.paystack_transaction_id)!==String(tx.id)))return fail(res,409,'PAYSTACK_TRANSACTION_MISMATCH','The provider transaction does not match the transaction already recorded for this payment.');
+      const quote=await req.supabase.from('group_enterprise_quotes').select('id,request_id,amount_naira,status,expires_at').eq('id',local.data.quote_id).single();if(quote.error)throw quote.error;
       const payerUserId=await resolveGroupBillingPayer(req.supabase,quote.data.request_id);
       if(payerUserId!==req.user.id)return fail(res,403,'GROUP_PAYMENT_ACCESS_DENIED','Only the parent Group Enterprise billing owner can verify this payment.');
-      if(quote.data.status!=='accepted'||new Date(quote.data.expires_at).getTime()<=Date.now()||tx.reference!==p.data.reference||tx.currency!=='NGN'||Number(tx.amount)!==quote.data.amount_naira*100||local.data.amount_naira!==quote.data.amount_naira||String(tx.metadata?.group_quote_id)!==String(quote.data.id)||String(tx.metadata?.request_id)!==String(quote.data.request_id)||String(tx.metadata?.submitted_by)!==String(req.user.id)||tx.metadata?.group_enterprise!==true||tx.metadata?.billing_payer_type!=='parent_group')return fail(res,409,'PAYSTACK_METADATA_MISMATCH','The verified transaction does not match the accepted Group Enterprise quotation.');
-      const updated=await req.supabase.from('group_enterprise_payment_submissions').update({status:'submitted',paystack_transaction_id:String(tx.id),paid_at:tx.paid_at||new Date().toISOString()}).eq('id',local.data.id).eq('status','pending').select('id,status').maybeSingle();if(updated.error)throw updated.error;
+      const providerPaidAt=tx.paid_at||tx.paidAt;
+      const providerPaidAtMs=providerPaidAt?new Date(providerPaidAt).getTime():NaN;
+      const quoteExpiresAtMs=new Date(quote.data.expires_at).getTime();
+      if(tx.reference!==p.data.reference||tx.currency!=='NGN'||Number(tx.amount)!==quote.data.amount_naira*100||local.data.amount_naira!==quote.data.amount_naira||String(tx.metadata?.group_quote_id)!==String(quote.data.id)||String(tx.metadata?.request_id)!==String(quote.data.request_id)||String(tx.metadata?.submitted_by)!==String(req.user.id)||tx.metadata?.group_enterprise!==true||tx.metadata?.billing_payer_type!=='parent_group')return fail(res,409,'PAYSTACK_METADATA_MISMATCH','The verified transaction does not match the accepted Group Enterprise quotation.');
+      if(quote.data.status!=='accepted'||!Number.isFinite(providerPaidAtMs)||!Number.isFinite(quoteExpiresAtMs)||providerPaidAtMs>quoteExpiresAtMs){
+        const rejected=await req.supabase.from('group_enterprise_payment_submissions').update({status:'rejected',paystack_transaction_id:String(tx.id),paid_at:Number.isFinite(providerPaidAtMs)?new Date(providerPaidAtMs).toISOString():null,rejection_reason:'Paystack reported a successful charge outside the accepted quotation validity period. Manual refund/reconciliation is required.'}).eq('id',local.data.id).eq('status','pending').select('id,status').maybeSingle();
+        if(rejected.error)throw rejected.error;
+        return fail(res,409,'PAYSTACK_PAYMENT_AFTER_QUOTE_EXPIRY','Paystack confirmed the charge, but the quotation was no longer valid at the payment time. The transaction has been flagged for Platform Admin refund/reconciliation.');
+      }
+      const updated=await req.supabase.from('group_enterprise_payment_submissions').update({status:'submitted',paystack_transaction_id:String(tx.id),paid_at:new Date(providerPaidAtMs).toISOString()}).eq('id',local.data.id).eq('status','pending').select('id,status').maybeSingle();if(updated.error)throw updated.error;
       return res.json({data:{submission:updated.data||{id:local.data.id,status:'submitted'},verifiedByPaystack:true,awaitingPlatformAdminReview:true}});
     }catch(e){next(e);}
   });
@@ -303,8 +341,20 @@ export default function groupEnterpriseRoutes(config, { fetchImpl = fetch } = {}
     if(!p.success||(p.data.decision==='rejected'&&!p.data.reason))return fail(res,400,'INVALID_GROUP_PAYMENT_REVIEW','Provide a payment decision and a reason when rejecting.');
     try{
       if(!await isActiveCreatorAdmin(req.supabase,req.user.id))return fail(res,403,'PLATFORM_ADMIN_REQUIRED','HySmart Platform Admin access is required.');
-      const q=await req.supabase.from('group_enterprise_payment_submissions').update({status:p.data.decision,rejection_reason:p.data.decision==='rejected'?p.data.reason:null,reviewed_by:req.user.id,reviewed_at:new Date().toISOString()}).eq('id',p.data.paymentId).in('status',['submitted','pending']).select('id,quote_id,status').maybeSingle();
-      if(q.error)throw q.error;if(!q.data)return fail(res,409,'GROUP_PAYMENT_NOT_REVIEWABLE','This payment has already been reviewed.');
+      const existing=await req.supabase.from('group_enterprise_payment_submissions')
+        .select('id,quote_id,payment_method,paystack_transaction_id,status')
+        .eq('id',p.data.paymentId).maybeSingle();
+      if(existing.error)throw existing.error;
+      if(!existing.data||existing.data.status!=='submitted')
+        return fail(res,409,'GROUP_PAYMENT_NOT_REVIEWABLE','Only submitted payments that have completed the required payment checks can be reviewed.');
+      if(existing.data.payment_method==='paystack'&&!existing.data.paystack_transaction_id)
+        return fail(res,409,'PAYSTACK_VERIFICATION_REQUIRED','Paystack must confirm this transaction before Platform Admin review.');
+      const q=await req.supabase.from('group_enterprise_payment_submissions')
+        .update({status:p.data.decision,rejection_reason:p.data.decision==='rejected'?p.data.reason:null,reviewed_by:req.user.id,reviewed_at:new Date().toISOString()})
+        .eq('id',p.data.paymentId).eq('status','submitted')
+        .select('id,quote_id,status').maybeSingle();
+      if(q.error)throw q.error;
+      if(!q.data)return fail(res,409,'GROUP_PAYMENT_NOT_REVIEWABLE','This payment has already been reviewed.');
       // The database trigger settles the accepted quote and its consolidated parent invoice atomically when this payment becomes verified.
       return res.json({data:q.data});
     }catch(e){next(e);}

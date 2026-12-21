@@ -43,6 +43,16 @@ async function stationAccess(req, stationId) {
   return { station, leadership, manager, attendant, canManage: leadership || manager, canView: leadership || manager || attendant };
 }
 
+
+async function auditAtg(req, access, action, deviceId, metadata = {}) {
+  const result = await req.supabase.from('audit_events').insert({
+    company_id: access.station.company_id, station_id: access.station.id, actor_user_id: req.user.id,
+    action, entity_type: 'atg_device', entity_id: String(deviceId),
+    metadata: { ...metadata, actor_role: access.leadership ? 'COMPANY_LEADERSHIP' : 'STATION_MANAGER', branch_name: access.station.name, submission_category: 'tank_gauge_integration' },
+  });
+  if (result.error) throw result.error;
+}
+
 export function atgIngestRoutes(supabase) {
   const router = Router();
   router.post('/ingest', async (req, res, next) => {
@@ -134,6 +144,7 @@ export default function atgManagementRoutes() {
       }).select('id,station_id,tank_id,provider,model,external_device_id,serial_number,adapter_protocol,status,created_at').single();
       if (error?.code === '23505') return fail(res, 409, 'DEVICE_ALREADY_REGISTERED', 'This external device ID is already registered.');
       if (error) throw error;
+      await auditAtg(req, access, 'ATG_DEVICE_REGISTERED', data.id, { provider: data.provider, externalDeviceId: data.external_device_id });
       return res.status(201).json({ data: { device: data, deviceKey, ingestPath: '/api/integrations/atg/ingest', warning: 'Copy this credential now. It is shown only once; store it securely in the gateway.' } });
     } catch (error) { next(error); }
   });
@@ -147,6 +158,7 @@ export default function atgManagementRoutes() {
       const deviceKey = randomBytes(32).toString('base64url');
       const { data, error } = await req.supabase.from('atg_devices').update({ device_key_hash: hash(deviceKey) }).eq('id', id).eq('station_id', parsed.data.stationId).select('id,external_device_id,status').maybeSingle();
       if (error) throw error; if (!data) return fail(res, 404, 'NOT_FOUND', 'Device not found.');
+      await auditAtg(req, access, 'ATG_DEVICE_KEY_ROTATED', data.id, { externalDeviceId: data.external_device_id });
       return res.json({ data: { device: data, deviceKey, warning: 'The previous credential is now invalid. Store this new credential securely; it is shown only once.' } });
     } catch (error) { next(error); }
   });
@@ -158,6 +170,7 @@ export default function atgManagementRoutes() {
       if (!access.canManage) return fail(res, access.missing ? 404 : 403, access.missing ? 'NOT_FOUND' : 'FORBIDDEN', 'You cannot change this device.');
       const { data, error } = await req.supabase.from('atg_devices').update({ status: parsed.data.status }).eq('id', id).eq('station_id', parsed.data.stationId).select('id,status').maybeSingle();
       if (error) throw error; if (!data) return fail(res, 404, 'NOT_FOUND', 'Device not found.');
+      await auditAtg(req, access, 'ATG_DEVICE_STATUS_CHANGED', data.id, { status: data.status });
       return res.json({ data });
     } catch (error) { next(error); }
   });
