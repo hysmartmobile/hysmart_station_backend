@@ -31,6 +31,7 @@ import atgManagementRoutes, { atgIngestRoutes } from './routes/atg.js';
 import priceIntelligenceRoutes from './routes/priceIntelligence.js';
 import groupEnterpriseRoutes from './routes/groupEnterprise.js';
 import branchSubmissionRoutes from './routes/branchSubmissions.js';
+import managementQueryRoutes from './routes/managementQueries.js';
 
 export function createApp(config, supabase) {
   const app = express();
@@ -111,6 +112,7 @@ export function createApp(config, supabase) {
   app.use('/api/controls', subscriptionAccess(supabase), controlsRoutes());
   app.use('/api/governance', subscriptionAccess(supabase), governanceRoutes());
   app.use('/api/branch-submissions', subscriptionAccess(supabase), branchSubmissionRoutes());
+  app.use('/api/management-queries', subscriptionAccess(supabase), managementQueryRoutes());
   app.use('/api/stations', stationRoutes());
   app.use('/api', subscriptionAccess(supabase), teamRoutes(config));
   app.use(notFound);

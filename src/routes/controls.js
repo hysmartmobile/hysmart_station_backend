@@ -1190,19 +1190,20 @@ export default function controlsRoutes() {
       if (!a) return;
       if (!a.canManage) return fail(res,403,'FORBIDDEN','Only the assigned branch manager or company owner can view daily closing readiness.');
       const start = `${date}T00:00:00.000+01:00`, end = new Date(new Date(start).getTime()+86400000).toISOString();
-      const [shiftsQ, recsQ, closeQ] = await Promise.all([
+      const [shiftsQ, recsQ, closeQ, revisionsQ] = await Promise.all([
         req.supabase.from('station_cash_shifts').select('id,status,opened_at,closed_at,cashier_user_id,variance').eq('station_id',parsed.data.stationId).gte('opened_at',start).lt('opened_at',end).order('opened_at'),
         req.supabase.from('station_shift_reconciliations').select('cash_shift_id,expected_sales,collected_total,sales_variance,cash_variance,status,reconciled_at').eq('station_id',parsed.data.stationId),
-        req.supabase.from('station_daily_closing_reviews').select('*').eq('station_id',parsed.data.stationId).eq('business_date',date).maybeSingle()
+        req.supabase.from('station_daily_closing_reviews').select('*').eq('station_id',parsed.data.stationId).eq('business_date',date).maybeSingle(),
+        req.supabase.from('station_daily_closing_review_revisions').select('*').eq('station_id',parsed.data.stationId).eq('business_date',date).order('revision',{ascending:false})
       ]);
-      for (const q of [shiftsQ,recsQ,closeQ]) if(q.error) throw q.error;
+      for (const q of [shiftsQ,recsQ,closeQ,revisionsQ]) if(q.error) throw q.error;
       const recs = new Map((recsQ.data||[]).map(x=>[x.cash_shift_id,x]));
       const shifts = (shiftsQ.data||[]).map(x=>({...x,reconciliation:recs.get(x.id)||null}));
       const blockers = [];
       if(shifts.some(x=>x.status==='open')) blockers.push('Close every cashier shift opened on this date.');
       if(shifts.some(x=>x.status!=='open'&&!x.reconciliation)) blockers.push('Reconcile every closed cashier shift.');
       const summary = {shiftCount:shifts.length,openShifts:shifts.filter(x=>x.status==='open').length,unreconciledShifts:shifts.filter(x=>x.status!=='open'&&!x.reconciliation).length,reconciledShifts:shifts.filter(x=>!!x.reconciliation).length,expectedSales:shifts.reduce((n,x)=>n+Number(x.reconciliation?.expected_sales||0),0),collections:shifts.reduce((n,x)=>n+Number(x.reconciliation?.collected_total||0),0),salesVariance:shifts.reduce((n,x)=>n+Number(x.reconciliation?.sales_variance||0),0),cashVariance:shifts.reduce((n,x)=>n+Number(x.reconciliation?.cash_variance||0),0)};
-      res.json({data:{stationId:parsed.data.stationId,date,shifts,summary,blockers,ready:blockers.length===0,submission:closeQ.data||null,canSubmit:a.canManage&&!a.owner}});
+      res.json({data:{stationId:parsed.data.stationId,date,shifts,summary,blockers,ready:blockers.length===0,submission:closeQ.data||null,revisions:revisionsQ.data||[],canSubmit:a.canManage&&!a.owner}});
     } catch(e){next(e)}
   });
   r.post('/daily-closing/submit', async (req,res,next)=>{
@@ -1222,9 +1223,25 @@ export default function controlsRoutes() {
       if((sq.data||[]).some(x=>x.status==='open'||!reconciled.has(x.id))) return fail(res,409,'DAILY_CLOSE_BLOCKED','Close all shifts and save reconciliation for every closed shift before submitting the daily close.');
       const recs=(rq.data||[]).filter(x=>(sq.data||[]).some(s=>s.id===x.cash_shift_id));
       const summary={shiftCount:(sq.data||[]).length,reconciledShifts:recs.length,expectedSales:recs.reduce((n,x)=>n+Number(x.expected_sales||0),0),collections:recs.reduce((n,x)=>n+Number(x.collected_total||0),0),salesVariance:recs.reduce((n,x)=>n+Number(x.sales_variance||0),0),cashVariance:recs.reduce((n,x)=>n+Number(x.cash_variance||0),0)};
-      const result=await req.supabase.from('station_daily_closing_reviews').upsert({station_id:parsed.data.stationId,company_id:a.station.company_id,business_date:parsed.data.businessDate,submitted_by:req.user.id,manager_note:parsed.data.managerNote||null,summary,status:'submitted',submitted_at:new Date().toISOString(),reviewed_by:null,reviewed_at:null,review_note:null},{onConflict:'station_id,business_date'}).select('*').single();if(result.error)throw result.error;
-      await audit(req,a,'BRANCH_DAILY_CLOSE_SUBMITTED','station_daily_closing_review',result.data.id,{businessDate:parsed.data.businessDate,summary});
-      res.status(201).json({data:result.data});
+      const result=await req.supabase.rpc('submit_station_daily_close_revision',{
+        p_station_id:parsed.data.stationId,
+        p_company_id:a.station.company_id,
+        p_business_date:parsed.data.businessDate,
+        p_submitted_by:req.user.id,
+        p_manager_note:parsed.data.managerNote||null,
+        p_summary:summary
+      });
+      if(result.error){
+        const message=String(result.error.message||'');
+        if(message.includes('DAILY_CLOSE_APPROVED_LOCKED')) return fail(res,409,'DAILY_CLOSE_APPROVED_LOCKED','This daily close has already been approved and cannot be changed.');
+        if(message.includes('DAILY_CLOSE_NOT_REJECTED')) return fail(res,409,'DAILY_CLOSE_NOT_REJECTED','This daily close is awaiting owner review and cannot be resubmitted.');
+        if(message.includes('DAILY_CLOSE_COMPANY_MISMATCH')) return fail(res,403,'DAILY_CLOSE_COMPANY_MISMATCH','The selected branch does not belong to this company.');
+        if(message.includes('EXACT_BRANCH_MANAGER_REQUIRED')) return fail(res,403,'MANAGER_SUBMISSION_REQUIRED','Only an active manager assigned to this branch can submit its daily close.');
+        if(message.includes('INVALID_DAILY_CLOSE_SUBMISSION')) return fail(res,400,'VALIDATION_ERROR','The daily close submission is invalid.');
+        throw result.error;
+      }
+      const submission=result.data;
+      res.status(201).json({data:submission});
     }catch(e){next(e)}
   });
   return r;

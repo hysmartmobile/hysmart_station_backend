@@ -16,6 +16,17 @@ test('branch expenses are manager-submitted and independently reviewed/paid by c
  assert.match(migration,/operating_expenses_payment_integrity/);
  assert.match(migration,/OPERATING_EXPENSE_MARKED_PAID/);
  assert.match(migration,/EXPENSE_PAYMENT_EVIDENCE_REQUIRED/);
+
+ // Owner/director expense register must identify each submitter.
+ assert.match(route,/r\.get\('\/expenses'/);
+ assert.match(route,/from\('station_members'\)/);
+ assert.match(route,/select\('station_id,user_id,role,status'\)/);
+ assert.match(route,/getUserById\(userId\)/);
+ assert.match(route,/metadata\.full_name\s*\|\|\s*metadata\.name\s*\|\|\s*metadata\.display_name/);
+ assert.match(route,/requested_by_name:/);
+ assert.match(route,/requested_by_current_role:/);
+ assert.match(route,/requested_by_membership_status:/);
+ assert.match(route,/no_current_membership/);
 });
 
 test('company-wide inventory and dispute endpoints are owner/director protected',async()=>{

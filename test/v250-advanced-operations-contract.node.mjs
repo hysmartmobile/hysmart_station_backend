@@ -64,9 +64,13 @@ test('official stock positions use approved readings, verified deliveries and un
 test('escalation worker and PWA safety rules are present', () => {
   const worker = read('src/workers/anomaly-escalation.js');
   const sw = read('../station_pwa/public/sw.js');
+  const pwaPackage = JSON.parse(read('../station_pwa/package.json'));
   assert.match(worker, /next_escalation_at/);
   assert.match(worker, /ANOMALY_CASE_ESCALATED/);
   assert.match(sw, /const privatePrefixes = \[[\s\S]*?['"]\/api['"][\s\S]*?\]/);
   assert.match(sw, /path === prefix \|\| path\.startsWith\(`\$\{prefix\}\/`\)/);
-  assert.match(sw, /const CACHE_VERSION = 'v2\.45\.25'/);
+  assert.ok(
+    sw.includes(`const CACHE_VERSION = 'v${pwaPackage.version}';`),
+    'Service-worker cache version must match the frontend package version'
+  );
 });
