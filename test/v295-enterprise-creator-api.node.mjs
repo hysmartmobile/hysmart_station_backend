@@ -40,7 +40,7 @@ function setup({
       },
     },
     from(table) {
-      assert.ok(['creator_admins', 'enterprise_payment_submissions'].includes(table));
+      assert.ok(['creator_admins', 'enterprise_payment_submissions', 'enterprise_commercial_quotes'].includes(table));
       const query = {
         select() { return this; },
         eq() { return this; },
@@ -49,7 +49,9 @@ function setup({
               data: creatorActive ? { user_id: USER_ID } : null,
               error: creatorLookupError,
             }
-          : { data: paymentSubmission, error: null },
+          : table === 'enterprise_payment_submissions'
+          ? { data: paymentSubmission, error: null }
+          : { data: null, error: null },
       };
       return query;
     },
@@ -78,6 +80,7 @@ function setup({
 
 const paymentBody = {
   submissionId: '33333333-3333-4333-8333-333333333333',
+  evidenceNote: 'Test bank transfer evidence verified.',
 };
 
 const activationBody = {
@@ -165,7 +168,7 @@ test('payment verification calls the correct RPC with the authenticated actor', 
     p_actor_user_id: USER_ID,
     p_paystack_transaction_id: null,
     p_paid_at: null,
-    p_evidence_note: null,
+    p_evidence_note: paymentBody.evidenceNote,
   });
 });
 

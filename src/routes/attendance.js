@@ -143,6 +143,7 @@ export default function attendanceRoutes() {
       const result = await req.supabase.rpc('review_attendance_record', { p_attendance_id: req.params.id, p_reviewer: req.user.id, p_approve: p.data.approve, p_note: p.data.note || null });
       if (result.error) {
         const m = String(result.error.message || '');
+        if (m.includes('INVALID_ATTENDANCE_REVIEW')) return fail(res, 400, 'VALIDATION_ERROR', 'A valid approval or rejection decision is required.');
         if (m.includes('EXACT_BRANCH_MANAGER_REQUIRED')) return fail(res, 403, 'EXACT_BRANCH_MANAGER_REQUIRED', 'Only the active manager assigned to this exact branch can review attendant attendance.');
         if (m.includes('COMPANY_LEADERSHIP_REVIEW_REQUIRED')) return fail(res, 403, 'COMPANY_LEADERSHIP_REVIEW_REQUIRED', 'Company Owner/Director reviews branch manager attendance.');
         if (m.includes('SELF_APPROVAL_NOT_ALLOWED')) return fail(res, 409, 'SELF_APPROVAL_NOT_ALLOWED', 'A manager cannot approve their own attendance.');
@@ -150,7 +151,6 @@ export default function attendanceRoutes() {
         if (m.includes('REJECTION_REASON_REQUIRED')) return fail(res, 400, 'REJECTION_REASON_REQUIRED', 'Enter a reason when rejecting attendance.');
         throw result.error;
       }
-      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: p.data.approve ? 'ATTENDANCE_APPROVED' : 'ATTENDANCE_REJECTED', entity_type: 'attendance_record', entity_id: req.params.id, metadata: { actor_role: a.owner ? 'COMPANY_LEADERSHIP' : a.manager ? 'STATION_MANAGER' : 'UNKNOWN', branch_name: a.station.name, submission_category: 'attendance_review', note: p.data.note || null } });
       return res.json({ data: result.data });
     } catch (e) { return next(e); }
   });
@@ -159,30 +159,104 @@ export default function attendanceRoutes() {
     if (!z.string().uuid().safeParse(req.params.id).success) return fail(res, 400, 'INVALID_ATTENDANCE_ID', 'Invalid attendance record.');
     const p = correctionSchema.safeParse(req.body);
     if (!p.success) return fail(res, 400, 'VALIDATION_ERROR', 'Provide corrected clock-in and clock-out times and explain the correction.');
+
     try {
       const a = await access(req, p.data.stationId);
       if (a.error) return fail(res, 404, 'NOT_FOUND', 'Station not found.');
       if (!a.attendant && !a.manager) return fail(res, 403, 'FORBIDDEN', 'Only assigned staff can correct their own attendance.');
       if (new Date(p.data.clockOutAt) <= new Date(p.data.clockInAt)) return fail(res, 400, 'INVALID_ATTENDANCE_RANGE', 'Clock-out must be later than clock-in.');
-      const existing = await req.supabase.from('attendance_records').select('id,user_id,approval_status').eq('id', req.params.id).eq('station_id', p.data.stationId).maybeSingle();
-      if (existing.error) throw existing.error;
-      if (!existing.data || existing.data.user_id !== req.user.id) return fail(res, 404, 'ATTENDANCE_NOT_FOUND', 'Your attendance record was not found.');
-      if (existing.data.approval_status !== 'rejected') return fail(res, 409, 'ATTENDANCE_NOT_REJECTED', 'Only rejected attendance can be corrected and resubmitted.');
-      const updated = await req.supabase.from('attendance_records').update({ clock_in_at: p.data.clockInAt, clock_out_at: p.data.clockOutAt, approval_status: 'pending', status: 'closed', reviewed_by: null, reviewed_at: null, review_note: null, correction_note: p.data.note }).eq('id', req.params.id).eq('station_id', p.data.stationId).eq('user_id', req.user.id).select('id,station_id,user_id,clock_in_at,clock_out_at,status,approval_status,correction_note').single();
-      if (updated.error) throw updated.error;
-      await req.supabase.from('audit_events').insert({ company_id: a.station.company_id, station_id: a.station.id, actor_user_id: req.user.id, action: 'ATTENDANCE_CORRECTED_AND_RESUBMITTED', entity_type: 'attendance_record', entity_id: req.params.id, metadata: { actor_role: a.manager ? 'STATION_MANAGER' : 'ATTENDANT', branch_name: a.station.name, submission_category: 'attendance', note: p.data.note } });
-      const targetMembership = await req.supabase.from('station_members').select('role').eq('station_id', a.station.id).eq('user_id', req.user.id).eq('status', 'active').maybeSingle();
-      let reviewerIds = [];
-      if (!targetMembership.error && targetMembership.data?.role === 'ATTENDANT') {
-        const managerRows = await req.supabase.from('station_members').select('user_id').eq('station_id', a.station.id).eq('role', 'STATION_MANAGER').eq('status', 'active');
-        if (!managerRows.error) reviewerIds = (managerRows.data || []).map(x => x.user_id);
-      } else if (!targetMembership.error && targetMembership.data?.role === 'STATION_MANAGER') {
-        const leaders = await req.supabase.from('company_members').select('user_id').eq('company_id', a.station.company_id).eq('status', 'active').in('role', ['COMPANY_OWNER','COMPANY_ADMIN','COMPANY_DIRECTOR']);
-        if (!leaders.error) reviewerIds = (leaders.data || []).map(x => x.user_id);
+
+      const result = await req.supabase.rpc('resubmit_attendance_correction', {
+        p_attendance_id: req.params.id,
+        p_station_id: p.data.stationId,
+        p_actor: req.user.id,
+        p_clock_in_at: p.data.clockInAt,
+        p_clock_out_at: p.data.clockOutAt,
+        p_note: p.data.note
+      });
+
+      if (result.error) {
+        const m = String(result.error.message || '');
+        if (m.includes('INVALID_ATTENDANCE_CORRECTION')) return fail(res, 400, 'VALIDATION_ERROR', 'Provide valid corrected attendance times and a correction note.');
+        if (m.includes('ATTENDANCE_NOT_FOUND')) return fail(res, 404, 'ATTENDANCE_NOT_FOUND', 'Your attendance record was not found in this branch.');
+        if (m.includes('ATTENDANCE_NOT_REJECTED')) return fail(res, 409, 'ATTENDANCE_NOT_REJECTED', 'Only rejected attendance can be corrected and resubmitted.');
+        if (m.includes('ACTIVE_STAFF_ASSIGNMENT_REQUIRED')) return fail(res, 403, 'ACTIVE_STAFF_ASSIGNMENT_REQUIRED', 'An active assignment to this branch is required to resubmit attendance.');
+        if (m.includes('ATTENDANCE_STATION_NOT_FOUND')) return fail(res, 404, 'NOT_FOUND', 'Station not found.');
+        throw result.error;
       }
-      const notifications = [...new Set(reviewerIds)].filter(id => id !== req.user.id).map(user_id => ({ user_id, company_id: a.station.company_id, station_id: a.station.id, fingerprint: `attendance-resubmitted:${req.params.id}:${Date.now()}:${user_id}`, title: 'Corrected attendance requires review', message: `${req.user.user_metadata?.full_name || req.user.email || 'A staff member'} corrected and resubmitted attendance for ${a.station.name}. Review the record in Attendance.`, severity: 'info', notification_type: 'attendance_review', action_path: '/attendance' }));
-      if (notifications.length) await req.supabase.from('notification_inbox').insert(notifications);
-      return res.json({ data: updated.data, message: 'Corrected attendance resubmitted to the assigned reviewer for approval.' });
+
+      const updated = result.data;
+      if (!updated) throw new Error('Attendance correction RPC returned no record.');
+
+      // Notifications are best-effort; correction and audit are already committed.
+      try {
+        const targetMembership = await req.supabase
+          .from('station_members')
+          .select('role')
+          .eq('station_id', a.station.id)
+          .eq('user_id', req.user.id)
+          .eq('status', 'active')
+          .maybeSingle();
+
+        if (targetMembership.error) {
+          req.log?.warn?.({ err: targetMembership.error, attendanceId: req.params.id }, 'Could not determine attendance correction reviewers');
+        } else {
+          let reviewerIds = [];
+
+          if (targetMembership.data?.role === 'ATTENDANT') {
+            const managers = await req.supabase
+              .from('station_members')
+              .select('user_id')
+              .eq('station_id', a.station.id)
+              .eq('role', 'STATION_MANAGER')
+              .eq('status', 'active');
+
+            if (managers.error) {
+              req.log?.warn?.({ err: managers.error, attendanceId: req.params.id }, 'Could not load attendance correction reviewers');
+            } else {
+              reviewerIds = (managers.data || []).map(x => x.user_id);
+            }
+          } else if (targetMembership.data?.role === 'STATION_MANAGER') {
+            const leaders = await req.supabase
+              .from('company_members')
+              .select('user_id')
+              .eq('company_id', a.station.company_id)
+              .eq('status', 'active')
+              .in('role', ['COMPANY_OWNER','COMPANY_ADMIN','COMPANY_DIRECTOR']);
+
+            if (leaders.error) {
+              req.log?.warn?.({ err: leaders.error, attendanceId: req.params.id }, 'Could not load company attendance reviewers');
+            } else {
+              reviewerIds = (leaders.data || []).map(x => x.user_id);
+            }
+          }
+
+          const notifications = [...new Set(reviewerIds)]
+            .filter(id => id !== req.user.id)
+            .map(user_id => ({
+              user_id,
+              company_id: a.station.company_id,
+              station_id: a.station.id,
+              fingerprint: `attendance-resubmitted:${req.params.id}:${Date.now()}:${user_id}`,
+              title: 'Corrected attendance requires review',
+              message: `${req.user.user_metadata?.full_name || req.user.email || 'A staff member'} corrected and resubmitted attendance for ${a.station.name}. Review the record in Attendance.`,
+              severity: 'info',
+              notification_type: 'attendance_review',
+              action_path: '/attendance'
+            }));
+
+          if (notifications.length) {
+            const queued = await req.supabase.from('notification_inbox').insert(notifications);
+            if (queued.error) {
+              req.log?.warn?.({ err: queued.error, attendanceId: req.params.id }, 'Attendance correction notification could not be queued');
+            }
+          }
+        }
+      } catch (notificationError) {
+        req.log?.warn?.({ err: notificationError, attendanceId: req.params.id }, 'Attendance correction notification processing failed');
+      }
+
+      return res.json({ data: updated, message: 'Corrected attendance resubmitted to the assigned reviewer for approval.' });
     } catch (e) { return next(e); }
   });
 

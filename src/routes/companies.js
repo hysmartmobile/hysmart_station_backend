@@ -873,7 +873,62 @@ export default function companyRoutes() {
       if (!leader) return res.status(403).json({error:{code:'FORBIDDEN',message:'Company owner or director access is required to review expenses.'}});
       const q = await req.supabase.from('operating_expenses').select('*,stations(name)').eq('company_id',leader.company_id).order('incurred_on',{ascending:false}).limit(500);
       if (q.error) throw q.error;
-      res.json({data:q.data||[]});
+
+      const expenses = q.data || [];
+      const userIds = [...new Set(expenses.map(row => row.requested_by).filter(Boolean))];
+      const stationIds = [...new Set(expenses.map(row => row.station_id).filter(Boolean))];
+
+      const [membershipResult] = stationIds.length && userIds.length
+        ? await Promise.all([
+            req.supabase.from('station_members')
+              .select('station_id,user_id,role,status')
+              .in('station_id', stationIds)
+              .in('user_id', userIds),
+          ])
+        : [{ data: [], error: null }];
+
+      if (membershipResult.error) throw membershipResult.error;
+
+      const membershipBySubmitter = new Map(
+        (membershipResult.data || []).map(member => [
+          `${member.station_id}:${member.user_id}`,
+          member,
+        ])
+      );
+
+      const profilesByUser = new Map();
+      for (let i = 0; i < userIds.length; i += 5) {
+        const profiles = await Promise.all(userIds.slice(i, i + 5).map(async userId => {
+          try {
+            const result = await req.supabase.auth.admin.getUserById(userId);
+            return [userId, result.error ? null : result.data?.user || null];
+          } catch {
+            return [userId, null];
+          }
+        }));
+        for (const [userId, profile] of profiles) profilesByUser.set(userId, profile);
+      }
+
+      const enrichedExpenses = expenses.map(expense => {
+        const profile = profilesByUser.get(expense.requested_by);
+        const metadata = profile?.user_metadata || {};
+        const fullName = metadata.full_name || metadata.name || metadata.display_name;
+        const membership = membershipBySubmitter.get(
+          `${expense.station_id}:${expense.requested_by}`
+        );
+
+        return {
+          ...expense,
+          requested_by_name:
+            typeof fullName === 'string' && fullName.trim()
+              ? fullName.trim()
+              : profile?.email || 'Name unavailable',
+          requested_by_current_role: membership?.role || null,
+          requested_by_membership_status: membership?.status || 'no_current_membership',
+        };
+      });
+
+      res.json({data: enrichedExpenses});
     } catch(e) { next(e); }
   });
 
@@ -1153,6 +1208,15 @@ export default function companyRoutes() {
 
       if (managerCloseResult.error) throw managerCloseResult.error;
 
+      const managerCloseRevisionResult = await req.supabase
+        .from('station_daily_closing_review_revisions')
+        .select('id,submission_id,station_id,business_date,revision,submitted_by,manager_note,summary,status,submitted_at,reviewed_by,reviewed_at,review_note,archived_at')
+        .in('station_id', ids)
+        .eq('business_date', date)
+        .order('revision', { ascending: false });
+
+      if (managerCloseRevisionResult.error) throw managerCloseRevisionResult.error;
+
       // PostgREST commonly caps a response at 1,000 rows. Page explicitly so
       // the daily report does not silently omit shifts on busy branches.
       const pageSize = 1000;
@@ -1281,7 +1345,8 @@ export default function companyRoutes() {
 
       const profileIds = [...new Set([
         ...shiftRows.map((shift) => shift.cashier_user_id),
-        ...(managerCloseResult.data || []).map((item) => item.submitted_by),
+        ...(managerCloseResult.data || []).flatMap((item) => [item.submitted_by, item.reviewed_by]),
+        ...(managerCloseRevisionResult.data || []).flatMap((item) => [item.submitted_by, item.reviewed_by]),
       ].filter(Boolean))];
       const profileById = new Map();
       for (let i = 0; i < profileIds.length; i += 5) {
@@ -1304,8 +1369,20 @@ export default function companyRoutes() {
         (managerCloseResult.data || []).map((item) => [item.station_id, {
           ...item,
           submittedByName: profileName(item.submitted_by),
+          reviewedByName: profileName(item.reviewed_by),
         }])
       );
+      const managerCloseRevisions = new Map();
+      for (const item of managerCloseRevisionResult.data || []) {
+        if (!managerCloseRevisions.has(item.station_id)) {
+          managerCloseRevisions.set(item.station_id, []);
+        }
+        managerCloseRevisions.get(item.station_id).push({
+          ...item,
+          submittedByName: profileName(item.submitted_by),
+          reviewedByName: profileName(item.reviewed_by),
+        });
+      }
       // Rows are ordered newest-first. Keep the first row for each shift so
       // duplicate historical reconciliations cannot overwrite the latest one.
       const recs = new Map();
@@ -1446,6 +1523,7 @@ export default function companyRoutes() {
           address: st.address,
           status: st.status,
           dailyCloseSubmission: managerCloses.get(st.id) || null,
+          dailyCloseRevisions: managerCloseRevisions.get(st.id) || [],
           attendants: attendantRows,
           expectedSales: Number(branchExpectedSales.toFixed(2)),
           collections: Number(branchCollections.toFixed(2)),
@@ -1565,93 +1643,59 @@ export default function companyRoutes() {
         });
       }
 
-      const owner = await companyLeadership(req);
+      // The database RPC independently verifies active Owner/Director
+      // membership against the company that owns this exact submission.
+      // COMPANY_ADMIN is intentionally not permitted to review daily closes.
+      const review = await req.supabase.rpc('review_station_daily_close', {
+        p_submission_id: id,
+        p_reviewer: req.user.id,
+        p_approve: body.data.approve,
+        p_note: body.data.note || null,
+      });
 
-      if (!owner) {
-        return res.status(403).json({
-          error: {
-            code: 'FORBIDDEN',
-            message:
-              'Only an active company owner or director can review branch daily closes.',
-          },
-        });
+      if (review.error) {
+        const message = String(review.error.message || '');
+
+        if (message.includes('OWNER_DIRECTOR_REVIEW_REQUIRED')) {
+          return res.status(403).json({
+            error: {
+              code: 'FORBIDDEN',
+              message: 'Only an active company owner or director can review branch daily closes.',
+            },
+          });
+        }
+
+        if (message.includes('DAILY_CLOSE_NOT_FOUND')) {
+          return res.status(404).json({
+            error: {
+              code: 'NOT_FOUND',
+              message: 'Daily closing submission not found in your company.',
+            },
+          });
+        }
+
+        if (message.includes('DAILY_CLOSE_ALREADY_REVIEWED')) {
+          return res.status(409).json({
+            error: {
+              code: 'ALREADY_REVIEWED',
+              message: 'This submission has already been reviewed. A new manager submission is required to change it.',
+            },
+          });
+        }
+
+        if (message.includes('INVALID_DAILY_CLOSE_REVIEW')) {
+          return res.status(400).json({
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: 'The daily close review is invalid.',
+            },
+          });
+        }
+
+        throw review.error;
       }
 
-      const q = await req.supabase
-        .from('station_daily_closing_reviews')
-        .select('id,company_id,station_id,status,business_date')
-        .eq('id', id)
-        .eq('company_id', owner.company_id)
-        .maybeSingle();
-
-      if (q.error) throw q.error;
-
-      if (!q.data) {
-        return res.status(404).json({
-          error: {
-            code: 'NOT_FOUND',
-            message:
-              'Daily closing submission not found in your company.',
-          },
-        });
-      }
-
-      if (q.data.status !== 'submitted') {
-        return res.status(409).json({
-          error: {
-            code: 'ALREADY_REVIEWED',
-            message:
-              'This submission has already been reviewed. A new manager submission is required to change it.',
-          },
-        });
-      }
-
-      const update = await req.supabase
-        .from('station_daily_closing_reviews')
-        .update({
-          status: body.data.approve ? 'approved' : 'rejected',
-          reviewed_by: req.user.id,
-          reviewed_at: new Date().toISOString(),
-          review_note: body.data.note || null,
-        })
-        .eq('id', id)
-        .eq('company_id', owner.company_id)
-        .eq('status', 'submitted')
-        .select('*')
-        .maybeSingle();
-
-      if (update.error) throw update.error;
-
-      if (!update.data) {
-        return res.status(409).json({
-          error: {
-            code: 'ALREADY_REVIEWED',
-            message:
-              'This submission was reviewed by another action.',
-          },
-        });
-      }
-
-      const ae = await req.supabase
-        .from('audit_events')
-        .insert({
-          company_id: owner.company_id,
-          station_id: q.data.station_id,
-          actor_user_id: req.user.id,
-          action: body.data.approve
-            ? 'BRANCH_DAILY_CLOSE_APPROVED'
-            : 'BRANCH_DAILY_CLOSE_REJECTED',
-          entity_type: 'station_daily_closing_review',
-          entity_id: id,
-          metadata: {
-            businessDate: q.data.business_date,
-            note: body.data.note || null,
-          },
-        });
-
-      if (ae.error) throw ae.error;
-
-      return res.json({ data: update.data });
+      return res.json({ data: review.data });
     } catch (e) {
       next(e);
     }
