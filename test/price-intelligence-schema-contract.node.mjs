@@ -55,3 +55,11 @@ test('owner interface documents formulas, labels estimated WAPC and does not aut
   assert.match(route, /approved_price_per_unit/);
   assert.doesNotMatch(route, /update\(\{\s*approved_price_per_unit/);
 });
+
+test('Price Intelligence excludes disputed and rejected delivery receipts from landed cost and supplier selection', async () => {
+  const route = await readBackend('src/routes/priceIntelligence.js');
+  assert.match(route, /from\('delivery_receipt_checks'\)\s*\.select\('delivery_id,status'\)/);
+  assert.match(route, /receiptStatusByDelivery\.get\(d\.id\)/);
+  assert.match(route, /receiptStatus === undefined \|\| \['matched', 'short', 'over'\]\.includes\(receiptStatus\)/);
+  assert.match(route, /gaugeStatus !== undefined && gaugeStatus !== 'approved'/);
+});

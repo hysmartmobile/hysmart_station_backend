@@ -52,14 +52,30 @@ async function dashboard(req, sc) {
   const replacementByProduct = new Map();
   for (const item of replacement) if (!replacementByProduct.has(item.product_id)) replacementByProduct.set(item.product_id,item);
   const buildStation = async station => {
-    const [tanks, nozzles, deliveries, deliveryReviews, prices, oldSnapshot] = await Promise.all([
+    const [tanks, nozzles, deliveries, prices, oldSnapshot] = await Promise.all([
       rows(req.supabase.from('station_tanks').select('id,product_id,unit_of_measure,status,capacity_units,opening_stock_units,opening_stock_litres,opening_stock_unit_cost').eq('station_id',station.id).eq('status','active').limit(500)),
       rows(req.supabase.from('pump_nozzles').select('id,product_id,tank_id,status').eq('station_id',station.id).eq('status','active').limit(1000)),
       rows(req.supabase.from('tank_deliveries').select('id,tank_id,supplier_name,unit_cost_per_unit,unit_cost_per_litre,delivered_at').eq('station_id',station.id).order('delivered_at',{ascending:false}).limit(1000)),
-      rows(req.supabase.from('tank_delivery_gauge_reviews').select('delivery_id,status').eq('station_id',station.id).limit(2000)),
       rows(req.supabase.from('station_fuel_prices').select('product_id,unit_of_measure,approved_price_per_unit,updated_at').eq('station_id',station.id).limit(500)),
       rows(req.supabase.from('price_intelligence_daily_snapshots').select('product_id,replacement_cost').eq('station_id',station.id).gte('snapshot_date',day(8)).lte('snapshot_date',day(7)).order('snapshot_date',{ascending:false}).limit(100)),
     ]);
+    const deliveryIds = deliveries.map(d => d.id);
+    const [gaugeReviewsForDeliveries, receiptChecks] = deliveryIds.length
+      ? await Promise.all([
+          rows(req.supabase.from('tank_delivery_gauge_reviews')
+            .select('delivery_id,status')
+            .eq('station_id', station.id)
+            .in('delivery_id', deliveryIds)
+            .limit(1000)),
+          rows(req.supabase.from('delivery_receipt_checks')
+            .select('delivery_id,status')
+            .eq('station_id', station.id)
+            .in('delivery_id', deliveryIds)
+            .limit(1000)),
+        ])
+      : [[], []];
+    const gaugeReviewStatusByDelivery = new Map(gaugeReviewsForDeliveries.map(row => [row.delivery_id, row.status]));
+    const receiptStatusByDelivery = new Map(receiptChecks.map(row => [row.delivery_id, row.status]));
     const allNozzleIds = nozzles.map(n => n.id);
     const [allStockPositions, allReadings] = await Promise.all([
       Promise.all(tanks.map(t => req.supabase.rpc('calculate_station_tank_book_stock_units',{p_tank_id:t.id}).then(r => { if (r.error) throw r.error; return { tankId:t.id, stock:Number(r.data || 0) }; }))),
@@ -77,7 +93,13 @@ async function dashboard(req, sc) {
       const readings = allReadings.filter(r => nozzleIds.includes(r.nozzle_id));
       const stockUnits = productTanks.length ? stockPositions.reduce((sum,x)=>sum+x.stock,0) : null;
       const tankCapacityHeadroom = productTanks.length ? productTanks.reduce((sum,t)=>sum+Math.max(0,Number(t.capacity_units||0)-(stockPositions.find(x=>x.tankId===t.id)?.stock||0)),0) : null;
-      const productDeliveries = deliveries.filter(d => productTanks.some(t => t.id === d.tank_id) && (!deliveryReviews.some(g => g.delivery_id === d.id) || deliveryReviews.find(g => g.delivery_id === d.id)?.status === 'approved'));
+      const productDeliveries = deliveries.filter(d => {
+        if (!productTanks.some(t => t.id === d.tank_id)) return false;
+        const gaugeStatus = gaugeReviewStatusByDelivery.get(d.id);
+        if (gaugeStatus !== undefined && gaugeStatus !== 'approved') return false;
+        const receiptStatus = receiptStatusByDelivery.get(d.id);
+        return receiptStatus === undefined || ['matched', 'short', 'over'].includes(receiptStatus);
+      });
       const latestDelivery = productDeliveries[0];
       const openingCostRows = productTanks.map(t=>({quantity:Number(t.opening_stock_units??t.opening_stock_litres??0),cost:t.opening_stock_unit_cost==null?null:Number(t.opening_stock_unit_cost)})).filter(x=>x.quantity>0);
       const openingCostComplete = openingCostRows.length>0 && openingCostRows.every(x=>x.cost!=null);
