@@ -1363,7 +1363,9 @@ export default function companyRoutes() {
         const profile = profileById.get(userId);
         const metadata = profile?.user_metadata || {};
         const name = metadata.full_name || metadata.name || metadata.display_name;
-        return typeof name === 'string' && name.trim() ? name.trim() : null;
+        if (typeof name === 'string' && name.trim()) return name.trim();
+        const email = profile?.email;
+        return typeof email === 'string' && email.trim() ? email.trim() : null;
       };
       const managerCloses = new Map(
         (managerCloseResult.data || []).map((item) => [item.station_id, {
