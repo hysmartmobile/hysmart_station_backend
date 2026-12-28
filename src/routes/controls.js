@@ -1099,14 +1099,18 @@ export default function controlsRoutes() {
         // Do not finalize a shift while its opening or closing meter submissions
         // are still awaiting manager review. A rejected record must be corrected
         // before the shift can be closed and reconciled.
-        const [pendingOpenings, pendingLitres, pendingKg, roster, approvedOpenings] = await Promise.all([
+        const [pendingOpenings, pendingLitres, pendingKg, roster, approvedOpenings, pendingSalesSubmissions, unresolvedCashHandovers, completedNozzleSessions, approvedSalesReports] = await Promise.all([
           req.supabase.from('shift_meter_openings').select('id').eq('station_id', parsed.data.stationId).eq('cash_shift_id', id.data).eq('status', 'pending').limit(1),
           req.supabase.from('nozzle_meter_readings').select('id').eq('station_id', parsed.data.stationId).eq('cash_shift_id', id.data).eq('status', 'pending').limit(1),
           req.supabase.from('kg_nozzle_meter_readings').select('id').eq('station_id', parsed.data.stationId).eq('cash_shift_id', id.data).eq('status', 'pending').limit(1),
           req.supabase.from('shift_nozzle_roster').select('nozzle_id').eq('station_id', parsed.data.stationId).eq('cash_shift_id', id.data),
           req.supabase.from('shift_meter_openings').select('nozzle_id').eq('station_id', parsed.data.stationId).eq('cash_shift_id', id.data).eq('status', 'approved'),
+          req.supabase.from('attendant_sales_submissions').select('id').eq('station_id', parsed.data.stationId).eq('cash_shift_id', id.data).in('status', ['pending','rejected']).limit(1),
+          req.supabase.from('branch_accountability_transactions').select('id,status').eq('station_id', parsed.data.stationId).eq('related_shift_id', id.data).eq('from_user_id', shift.cashier_user_id).eq('transaction_type', 'cash_handover').in('status', ['pending_acknowledgement','disputed']).limit(1),
+          req.supabase.from('nozzle_sessions').select('id,attendance_record_id').eq('station_id', parsed.data.stationId).eq('cash_shift_id', id.data).eq('status', 'completed'),
+          req.supabase.from('attendant_sales_submissions').select('nozzle_session_id').eq('station_id', parsed.data.stationId).eq('cash_shift_id', id.data).eq('status', 'approved'),
         ]);
-        const pendingError = [pendingOpenings, pendingLitres, pendingKg, roster, approvedOpenings].find(q => q.error)?.error;
+        const pendingError = [pendingOpenings, pendingLitres, pendingKg, roster, approvedOpenings, pendingSalesSubmissions, unresolvedCashHandovers, completedNozzleSessions, approvedSalesReports].find(q => q.error)?.error;
         if (pendingError) throw pendingError;
         const expectedNozzles = roster.data || [];
         const approvedNozzleIds = new Set((approvedOpenings.data || []).map(x => x.nozzle_id));
@@ -1116,6 +1120,10 @@ export default function controlsRoutes() {
         if ((pendingOpenings.data || []).length || (pendingLitres.data || []).length || (pendingKg.data || []).length) {
           return fail(res, 409, 'METER_APPROVAL_PENDING', 'This shift has opening or closing meter readings awaiting manager approval. Resolve every pending reading before closing the shift.');
         }
+        if ((pendingSalesSubmissions.data || []).length) return fail(res, 409, 'ATTENDANT_SALES_SUBMISSIONS_PENDING', 'An attendant sales report is pending or rejected. Approve it or have the attendant correct and resubmit it before closing this cashier shift.');
+        if ((unresolvedCashHandovers.data || []).length) return fail(res, 409, 'CASH_HANDOVER_UNRESOLVED', 'The attendant cash handover has not been acknowledged or its dispute is unresolved. Resolve the cash custody record before closing this shift.');
+        const approvedSessionIds = new Set((approvedSalesReports.data || []).map(row => row.nozzle_session_id));
+        if ((completedNozzleSessions.data || []).some(row => row.attendance_record_id && !approvedSessionIds.has(row.id))) return fail(res, 409, 'ATTENDANT_SALES_SUBMISSION_REQUIRED', 'Every attendance-linked completed nozzle session needs a manager-approved sales collection report before this cashier shift can close.');
 
         const result = parsed.data.idempotencyKey
           ? await req.supabase.rpc('close_station_cash_shift_idempotent', {
@@ -1139,6 +1147,9 @@ export default function controlsRoutes() {
             result.error.message || ''
           );
 
+          if (message.includes('ATTENDANT_SALES_SUBMISSIONS_PENDING')) return fail(res, 409, 'ATTENDANT_SALES_SUBMISSIONS_PENDING', 'Resolve pending or rejected attendant sales reports before closing this cashier shift.');
+          if (message.includes('CASH_HANDOVER_UNRESOLVED')) return fail(res, 409, 'CASH_HANDOVER_UNRESOLVED', 'The attendant cash handover must be acknowledged or its dispute resolved before closing this shift.');
+          if (message.includes('ATTENDANT_SALES_SUBMISSION_REQUIRED')) return fail(res, 409, 'ATTENDANT_SALES_SUBMISSION_REQUIRED', 'Submit and approve the sales collection report for every completed attendant nozzle session before closing this shift.');
           if (message.includes('IDEMPOTENCY_KEY_REUSED')) {
             return fail(res, 409, 'IDEMPOTENCY_KEY_REUSED', 'This shift request key was already used for different details. Refresh the shift ledger before submitting a new operation.');
           }

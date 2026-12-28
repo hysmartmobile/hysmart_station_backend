@@ -19,14 +19,15 @@ test('dashboard identity displays user name, company role, company and branch lo
   assert.match(overview, /assignedNozzles\.map/);
 });
 
-test('attendant operations response hides owner inventory/finance review datasets and returns only roster nozzles', () => {
+test('attendant operations response hides owner inventory/finance review datasets while exposing active equipment for nozzle selection', () => {
   const operations = read('src/routes/operations.js');
   assert.match(operations, /const attendantHidden=new Set/);
   assert.match(operations, /tank_delivery_gauge_reviews/);
   assert.match(operations, /data\.tank_stock_positions=\[\]/);
   assert.match(operations, /station_tanks:'id,station_id,product_id,name,unit_of_measure,status'/);
   assert.match(operations, /fuel_products:'id,company_id,name,code,unit_of_measure,status'/);
-  assert.match(operations, /data\.pump_nozzles=data\.pump_nozzles\.filter/);
+  assert.match(operations, /data\.assignedNozzleIds=assignedNozzles\.map\(row=>row\.id\)/);
+  assert.match(operations, /\.eq\('status','active'\)/);
   assert.match(operations, /assignedNozzles/);
 });
 

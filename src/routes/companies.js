@@ -954,8 +954,8 @@ export default function companyRoutes() {
 
   r.post('/expenses/:id/review', async (req, res, next) => {
     try {
-      const p=z.object({approve:z.boolean(),note:z.string().trim().max(500).optional()}).safeParse(req.body);
-      if(!p.success)return res.status(400).json({error:{code:'VALIDATION_ERROR',message:'Choose approve or reject and optionally provide a review note.'}});
+      const p=z.object({approve:z.boolean(),note:z.string().trim().max(500).optional()}).superRefine((value,ctx)=>{if(!value.approve&&(!value.note||value.note.length<3))ctx.addIssue({code:z.ZodIssueCode.custom,path:['note'],message:'A rejection reason of at least 3 characters is required.'})}).safeParse(req.body);
+      if(!p.success)return res.status(400).json({error:{code:'VALIDATION_ERROR',message:'Choose approve or reject. A rejection must include a reason of at least 3 characters.'}});
       const leader=await companyLeadership(req);
       if(!leader)return res.status(403).json({error:{code:'FORBIDDEN',message:'Only a company owner or director can review expenses.'}});
       const existing=await req.supabase.from('operating_expenses').select('id,company_id,status,requested_by').eq('id',req.params.id).eq('company_id',leader.company_id).maybeSingle();
@@ -1829,7 +1829,7 @@ export default function companyRoutes() {
           return res.status(409).json({ error: { code: 'ACCOUNT_ALREADY_HAS_COMPANY', message: 'This account already belongs to a company. Sign in with the existing account instead of creating another company.' } });
         }
         if (/COMPANY_NAME_ALREADY_EXISTS|companies_normalized_name_unique/i.test(message) || q.error.code === '23505') {
-          return res.status(409).json({ error: { code: 'COMPANY_NAME_ALREADY_EXISTS', message: 'A company with this name already exists. Check the company name and use the existing company account if it is yours.' } });
+          return res.status(409).json({ error: { code: 'COMPANY_NAME_ALREADY_EXISTS', message: 'A company with this name already exists on HySmart. Please enter your correct company name and choose a unique company name.' } });
         }
         throw q.error;
       }

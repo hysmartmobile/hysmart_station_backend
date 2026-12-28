@@ -7,7 +7,7 @@ test('operations asset response exposes authenticated user id for own-shift filt
   const route = read('src/routes/operations.js');
   assert.match(route, /currentUserId\s*:\s*req\.user\.id/);
   assert.doesNotMatch(route, /data\.station_tanks=data\.station_tanks\|\|\[\];data\.station_pumps=data\.station_pumps\|\|\[\];data\.pump_nozzles=data\.pump_nozzles\|\|\[\]/);
-  assert.match(route, /Station-scoped asset records are visible to authorized attendants/);
+  assert.match(route, /Attendants may choose any configured active nozzle in their assigned branch/);
   const component = read('../station_pwa/src/pages/ShiftOpeningWorkflow.jsx');
   assert.match(component, /s\.cashier_user_id\s*===\s*assets\?\.currentUserId/);
   assert.match(component, /No open cashier shift was found for your account/);

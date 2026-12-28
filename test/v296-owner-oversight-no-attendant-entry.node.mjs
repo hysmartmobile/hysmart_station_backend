@@ -24,11 +24,15 @@ test('company owners and directors are rejected from litre and kg collection-ent
   assert.match(backend, /isOwner:a\.owner,isManager:a\.manager&&!a\.owner/);
 });
 
-test('Sales page only exposes attendant entry forms to assigned managers and attendants', () => {
-  assert.match(frontend, /data\?\.permissions\?\.isManager\|\|data\?\.permissions\?\.isAttendant/);
-  assert.doesNotMatch(frontend, /\(data\?\.permissions\?\.canManage\|\|data\?\.permissions\?\.isAttendant\)/);
+test('Sales page exposes entry forms only to attendants while managers receive review-only controls', () => {
+  assert.match(frontend, /data\?\.permissions\?\.isAttendant&&<div className=\"content-card\"><div className=\"card-heading\"><Gauge\/>/);
+  assert.match(frontend, /Branch Manager workspace is review-only/);
 });
 
-test('attendant entry view does not expose manager-only stock-check and reconciliation tabs', () => {
-  assert.match(frontend, /data\?\.permissions\?\.isManager\?\[\['kg-stock-check','LPG stock check'\],\['reconcile','Reconcile shift'\]\]/);
+test('legacy manager meter and collection endpoints are review-only', () => {
+  for (const endpoint of ["r.post('/meter-readings'", "r.post('/kg-meter-readings'", "r.post('/collections'", "r.post('/kg-collections'"]) {
+    const start = backend.indexOf(endpoint);
+    const next = backend.indexOf("r.post('", start + endpoint.length);
+    assert.match(backend.slice(start, next < 0 ? undefined : next), /BRANCH_MANAGER_REVIEW_ONLY/);
+  }
 });

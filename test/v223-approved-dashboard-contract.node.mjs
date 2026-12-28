@@ -41,8 +41,8 @@ test('frontend normalizes documented API origin values to the /api route prefix'
   assert.match(app, /apiRequest\('\/me'/);
 });
 
-test('attendant navigation exposes only attendance, sales, alerts, messages and overview', () => {
-  assert.match(layout, /const attendantRoutes = new Set\(\[[^\]]*'\/sales'[^\]]*\]\)/s);
-  assert.doesNotMatch(layout.match(/const attendantRoutes = new Set\(\[[^\]]*\]\)/s)?.[0] || '', /'\/messages'/);
+test('attendant navigation exposes the focused workboard, attendance and cash accountability modules', () => {
+  assert.match(layout, /const attendantRoutes = new Set\(\[[^\]]*'\/attendance'[^\]]*'\/accountability'[^\]]*\]\)/s);
+  assert.doesNotMatch(layout.match(/const attendantRoutes = new Set\(\[[^\]]*\]\)/s)?.[0] || '', /'\/sales'/);
   assert.match(layout, /activeStationRoles\.includes\('STATION_MANAGER'\)/);
 });

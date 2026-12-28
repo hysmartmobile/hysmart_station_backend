@@ -42,12 +42,14 @@ test('v2.23.2 controls UI writes official litre and kg stock-check ledgers', () 
   assert.match(ui, /Physical kg stock check/);
 });
 
-test('v2.23.2 manager and attendant dashboards expose role-relevant operational metrics', () => {
+test('manager dashboard prioritizes attendant review tasks while attendant dashboard retains personal metrics', () => {
   const ui = read('station_pwa/src/pages/OverviewPage.jsx');
-  assert.match(ui, /Pending meter readings/);
-  assert.match(ui, /Open cashier shifts/);
-  assert.match(ui, /Awaiting reconciliation/);
+  const managerTasks = read('station_pwa/src/components/ManagerTaskCentre.jsx');
+  assert.match(ui, /<ManagerTaskCentre/);
+  assert.match(managerTasks, /attendance\/outstanding/);
+  assert.match(managerTasks, /operations\/meter-approvals|meterApprovals/);
+  assert.match(managerTasks, /AttendantSalesSubmissionReview/);
+  assert.match(managerTasks, /Prepare and submit branch daily close/);
   assert.match(ui, /My attendance/);
   assert.match(ui, /My collections/);
-  assert.match(ui, /operations\/meter-approvals/);
 });
