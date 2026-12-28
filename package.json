@@ -1,0 +1,29 @@
+{
+  "name": "hysmart-station-api",
+  "version": "2.47.8",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "notifications:run": "node src/workers/notification-delivery.js",
+    "anomalies:escalate": "node src/workers/anomaly-escalation.js",
+    "test": "vitest run && node --test test/*.node.mjs",
+    "check": "node scripts/check-syntax.mjs",
+    "price-intelligence:daily": "node src/workers/price-intelligence-daily.js",
+    "enterprise-maintenance:daily": "node src/workers/enterprise-maintenance-invoices.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "supertest": "^7.0.0",
+    "vitest": "^2.1.8"
+  }
+}
