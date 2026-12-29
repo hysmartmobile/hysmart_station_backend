@@ -1,6 +1,6 @@
 {
   "name": "hysmart-station-api",
-  "version": "2.47.8",
+  "version": "2.47.14",
   "private": true,
   "type": "module",
   "scripts": {

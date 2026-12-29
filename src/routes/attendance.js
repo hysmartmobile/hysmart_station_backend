@@ -118,7 +118,7 @@ export default function attendanceRoutes() {
     try {
       const a=await access(req,p.data.stationId);
       if (a.error) return fail(res,404,'NOT_FOUND','Branch not found.');
-      if (!a.manager) return fail(res,403,'EXACT_BRANCH_MANAGER_REQUIRED','Only the active Branch Manager assigned to this exact branch can authorize this exception.');
+      if (!a.manager || a.owner) return fail(res,403,'EXACT_BRANCH_MANAGER_REQUIRED','Only the active Branch Manager assigned to this exact branch can authorize this exception.');
       const result=await req.supabase.rpc('authorize_attendant_attendance_exception',{p_station_id:p.data.stationId,p_attendant_id:p.data.attendantId,p_attendance_record_id:p.data.attendanceRecordId,p_manager_id:req.user.id,p_reason:p.data.reason});
       if (result.error) {
         const m=String(result.error.message||'');
@@ -140,6 +140,7 @@ export default function attendanceRoutes() {
     try {
       const a = await access(req, p.data.stationId);
       if (a.error) return fail(res, 404, 'NOT_FOUND', 'Station not found.');
+      if (a.owner) return fail(res, 403, 'LEADERSHIP_ATTENDANCE_OVERSIGHT_ONLY', 'Company Owners and Directors cannot clock in or out as branch staff.');
       if (a.manager) return fail(res, 403, 'MANAGER_ATTENDANCE_REVIEW_ONLY', 'Branch Managers review attendant attendance; they do not clock in or out from the manager workspace.');
       if (!a.attendant) return fail(res, 403, 'FORBIDDEN', 'Only an assigned attendant can clock in.');
       const existing = await req.supabase.from('attendance_records').select('id').eq('station_id', p.data.stationId).eq('user_id', req.user.id).is('clock_out_at', null).limit(1);
@@ -167,6 +168,7 @@ export default function attendanceRoutes() {
     try {
       const a = await access(req, p.data.stationId);
       if (a.error) return fail(res, 404, 'NOT_FOUND', 'Station not found.');
+      if (a.owner) return fail(res, 403, 'LEADERSHIP_ATTENDANCE_OVERSIGHT_ONLY', 'Company Owners and Directors cannot clock in or out as branch staff.');
       if (a.manager) return fail(res, 403, 'MANAGER_ATTENDANCE_REVIEW_ONLY', 'Branch Managers review attendant attendance; they do not clock in or out from the manager workspace.');
       if (!a.attendant) return fail(res, 403, 'FORBIDDEN', 'Only an assigned attendant can clock out.');
       const openingSession = await req.supabase.from('nozzle_sessions').select('id').eq('station_id', p.data.stationId).eq('attendant_id', req.user.id).eq('status', 'opening_pending').maybeSingle();
@@ -214,7 +216,7 @@ export default function attendanceRoutes() {
       const targetMembership = await req.supabase.from('station_members').select('role,status').eq('station_id', p.data.stationId).eq('user_id', existing.data.user_id).maybeSingle();
       if (targetMembership.error) throw targetMembership.error;
       if (targetMembership.data?.status !== 'active') return fail(res, 409, 'ACTIVE_STAFF_ASSIGNMENT_REQUIRED', 'The staff member no longer has an active assignment to this branch.');
-      if (targetMembership.data.role === 'ATTENDANT' && !a.manager) return fail(res, 403, 'EXACT_BRANCH_MANAGER_REQUIRED', 'Only the active manager assigned to this exact branch can review attendant attendance.');
+      if (targetMembership.data.role === 'ATTENDANT' && (!a.manager || a.owner)) return fail(res, 403, 'EXACT_BRANCH_MANAGER_REQUIRED', 'Only the active manager assigned to this exact branch can review attendant attendance.');
       if (targetMembership.data.role === 'STATION_MANAGER' && !a.owner) return fail(res, 403, 'COMPANY_LEADERSHIP_REVIEW_REQUIRED', 'Company Owner/Director reviews branch manager attendance.');
       if (!['ATTENDANT','STATION_MANAGER'].includes(targetMembership.data.role)) return fail(res, 403, 'ACTIVE_STAFF_ASSIGNMENT_REQUIRED', 'Only assigned branch staff attendance can be reviewed.');
       if (existing.data.approval_status !== 'pending' || !existing.data.clock_out_at) return fail(res, 409, 'ATTENDANCE_NOT_PENDING', 'Only completed attendance submissions can be reviewed.');
@@ -242,6 +244,7 @@ export default function attendanceRoutes() {
     try {
       const a = await access(req, p.data.stationId);
       if (a.error) return fail(res, 404, 'NOT_FOUND', 'Station not found.');
+      if (a.owner) return fail(res, 403, 'LEADERSHIP_ATTENDANCE_OVERSIGHT_ONLY', 'Company Owners and Directors cannot submit attendant attendance corrections.');
       if (a.manager) return fail(res, 403, 'MANAGER_ATTENDANCE_REVIEW_ONLY', 'Branch Managers review attendant attendance and cannot submit attendance corrections as an attendant.');
       if (!a.attendant) return fail(res, 403, 'FORBIDDEN', 'Only an assigned attendant can correct their own attendance.')
       if (new Date(p.data.clockOutAt) <= new Date(p.data.clockInAt)) return fail(res, 400, 'INVALID_ATTENDANCE_RANGE', 'Clock-out must be later than clock-in.');

@@ -6,7 +6,7 @@ export default function healthRoutes(config, supabase) {
     data: {
       status: 'ok',
       service: 'hysmart-station-api',
-      version: config.version || '2.45.16',
+      version: config.version || '2.47.14',
       environment: config.nodeEnv,
       checks: { api: 'ok', supabaseConfigured: Boolean(supabase) },
     },

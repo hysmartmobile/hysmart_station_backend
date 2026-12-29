@@ -11,7 +11,7 @@
 ## Production release requirements
 
 - Set `NODE_ENV=production`, the production Supabase URL/service-role key, a live Paystack secret key, and every approved HTTPS frontend origin.
-- Apply and verify database migrations in order through `0063_cash_flow_price_intelligence.sql` on a staging project first. Do not apply them to production without an approved backup and migration plan.
+- Apply and verify the complete migration sequence included in this bundle through `0117_delivery_gauge_as_of_submission.sql` on a staging project first. Do not skip migrations or apply them to production without an approved backup and migration plan. Do not apply them to production without an approved backup and migration plan.
 - Configure and test the private payment-evidence storage bucket, notification delivery provider, scheduled workers, ATG device credentials, and database policies required by the enabled features.
 - Run the complete API and frontend test suites and end-to-end staging checks before production traffic.
 - Verify `/api/health/ready`, authentication, role boundaries, shift opening/closing, meter approval, collection reconciliation, offline queue recovery, billing and payment verification against staging.

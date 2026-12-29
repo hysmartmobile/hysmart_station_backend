@@ -8,7 +8,7 @@ const overview = readFileSync(new URL('../../station_pwa/src/pages/OverviewPage.
 test('owner control-centre endpoint requires active company owner/director membership', () => {
   const start = route.indexOf("r.get('/owner-control-centre'");
   assert.notEqual(start, -1);
-  const section = route.slice(start, route.indexOf("r.get('/financial-report'", start));
+  const section = route.slice(start, route.indexOf("r.get('/tank-accountability'", start));
   assert.match(section, /companyLeadership\(req\)/);
   assert.match(section, /if \(!leader\)/);
   assert.match(section, /res\.status\(403\)/);
@@ -17,7 +17,7 @@ test('owner control-centre endpoint requires active company owner/director membe
 
 test('owner approval queue is constrained to the authorised company branches', () => {
   const start = route.indexOf("r.get('/owner-control-centre'");
-  const section = route.slice(start, route.indexOf("r.get('/financial-report'", start));
+  const section = route.slice(start, route.indexOf("r.get('/tank-accountability'", start));
   for (const table of ['tank_delivery_gauge_reviews','fuel_price_change_requests','stock_adjustment_requests','kg_stock_adjustment_requests']) {
     assert.ok(section.includes(`from('${table}')`), `missing ${table}`);
     assert.ok(section.includes(".in('station_id', stationIds)"), `missing branch scope for ${table}`);

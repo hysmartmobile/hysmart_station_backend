@@ -10,6 +10,9 @@ export function errorHandler(err, req, res, _next) {
     return res.status(403).json({ error: { code: 'ORIGIN_NOT_ALLOWED', message: 'This browser origin is not allowed.', requestId: req.requestId } });
   }
   const status = Number(err?.statusCode || err?.status);
+  if (status === 503 && err?.code === 'COMPANY_INVENTORY_SCHEMA_NOT_READY') {
+    return res.status(503).json({ error: { code: err.code, message: err.message, requestId: req.requestId } });
+  }
   if (status === 400 && err?.type === 'entity.parse.failed') {
     return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'Request body must be valid JSON.', requestId: req.requestId } });
   }

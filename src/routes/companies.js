@@ -155,6 +155,7 @@ export default function companyRoutes() {
         .select('id,name,address,status').eq('company_id', leader.company_id).order('name').limit(500);
       if (stationResult.error) throw stationResult.error;
       const stations = stationResult.data || [];
+      const currency = await companyCurrency(req, leader.company_id);
       const stationIds = stations.map(station => station.id);
       const [membershipResult, attendanceResult] = stationIds.length ? await Promise.all([
         req.supabase.from('station_members').select('station_id,user_id,role,status,created_at')
@@ -355,6 +356,7 @@ export default function companyRoutes() {
         .select('id,name,status').eq('company_id', leader.company_id).order('name').limit(500);
       if (stationResult.error) throw stationResult.error;
       const stations = stationResult.data || [];
+      const currency = await companyCurrency(req, leader.company_id);
       const stationIds = stations.map(item => item.id);
       if (!stationIds.length) {
         return res.json({ data: { generatedAt: new Date().toISOString(), counts: { deliveries: 0, fuelPrices: 0, litreStockAdjustments: 0, kgStockAdjustments: 0, total: 0 }, approvals: [] } });
@@ -408,6 +410,179 @@ export default function companyRoutes() {
       };
       const capped = Object.entries(raw).filter(([, items]) => items.length >= 1000).map(([key]) => key);
       return res.json({ data: { generatedAt: new Date().toISOString(), counts, approvals, capped } });
+    } catch (e) { next(e); }
+  });
+
+
+  // Company-wide tank accountability is read-only oversight. It never performs
+  // branch measurements, reconciliations, or attendant reviews on behalf of staff.
+  r.get('/tank-accountability', async (req, res, next) => {
+    try {
+      const leader = await companyLeadership(req);
+      if (!leader) return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Company owner or director access is required for tank accountability.' } });
+      const stationResult = await req.supabase.from('stations').select('id,name,status,address').eq('company_id', leader.company_id).order('name').limit(500);
+      if (stationResult.error) throw stationResult.error;
+      const stations = stationResult.data || [];
+      const currency = await companyCurrency(req, leader.company_id);
+      const stationIds = stations.map(row => row.id);
+      if (!stationIds.length) return res.json({ data: { generatedAt: new Date().toISOString(), branches: [], totals: { tanks: 0, pendingDeliveryReviews: 0, missingPhysicalChecks: 0, staleAtgReadings: 0 } } });
+
+      const now = new Date();
+      const readAllRows = async makeQuery => {
+        const rows = [];
+        for (let offset = 0; offset < 1000000; offset += 1000) {
+          const result = await makeQuery().range(offset, offset + 999);
+          if (result.error) throw result.error;
+          rows.push(...(result.data || []));
+          if (!result.data || result.data.length < 1000) break;
+        }
+        return { data: rows, error: null };
+      };
+      const dayStartDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+      const dayStart = dayStartDate.toISOString();
+      const weekStartDate = new Date(dayStartDate);
+      weekStartDate.setUTCDate(weekStartDate.getUTCDate() - ((weekStartDate.getUTCDay() + 6) % 7));
+      const monthStartDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+      const weekStart = weekStartDate.toISOString();
+      const monthStart = monthStartDate.toISOString();
+      const staleBefore = new Date(now.getTime() - 15 * 60 * 1000).toISOString();
+      const [tankQ, nozzleQ, litreSalesQ, kgSalesQ, litreWeekQ, kgWeekQ, litreMonthQ, kgMonthQ, litreChecksQ, kgChecksQ, atgQ, reviewQ, reviewAllQ, deliveryQ, deliveryTodayQ, receiptChecksQ] = await Promise.all([
+        readAllRows(() => req.supabase.from('station_tanks').select('id,station_id,product_id,name,unit_of_measure,capacity_units,opening_stock_units,opening_stock_unit_cost,status').in('station_id', stationIds).eq('status', 'active').order('name')),
+        readAllRows(() => req.supabase.from('pump_nozzles').select('id,station_id,tank_id,name').in('station_id', stationIds).order('id')),
+        readAllRows(() => req.supabase.from('nozzle_meter_readings').select('station_id,nozzle_id,litres_sold,expected_amount,recorded_at').in('station_id', stationIds).eq('status', 'approved').gte('recorded_at', dayStart).order('recorded_at')),
+        readAllRows(() => req.supabase.from('kg_nozzle_meter_readings').select('station_id,nozzle_id,kg_sold,expected_amount,recorded_at').in('station_id', stationIds).eq('status', 'approved').gte('recorded_at', dayStart).order('recorded_at')),
+        readAllRows(() => req.supabase.from('nozzle_meter_readings').select('station_id,nozzle_id,litres_sold,expected_amount,recorded_at').in('station_id', stationIds).eq('status', 'approved').gte('recorded_at', weekStart).order('recorded_at')),
+        readAllRows(() => req.supabase.from('kg_nozzle_meter_readings').select('station_id,nozzle_id,kg_sold,expected_amount,recorded_at').in('station_id', stationIds).eq('status', 'approved').gte('recorded_at', weekStart).order('recorded_at')),
+        readAllRows(() => req.supabase.from('nozzle_meter_readings').select('station_id,nozzle_id,litres_sold,expected_amount,recorded_at').in('station_id', stationIds).eq('status', 'approved').gte('recorded_at', monthStart).order('recorded_at')),
+        readAllRows(() => req.supabase.from('kg_nozzle_meter_readings').select('station_id,nozzle_id,kg_sold,expected_amount,recorded_at').in('station_id', stationIds).eq('status', 'approved').gte('recorded_at', monthStart).order('recorded_at')),
+        readAllRows(() => req.supabase.from('tank_stock_checks').select('id,station_id,tank_id,book_stock_litres,measured_stock_litres,variance_litres,measurement_method,measured_at,notes').in('station_id', stationIds).order('measured_at', { ascending: false })),
+        readAllRows(() => req.supabase.from('kg_tank_stock_checks').select('id,station_id,tank_id,book_stock_kg,measured_stock_kg,variance_kg,measurement_method,measured_at,notes').in('station_id', stationIds).order('measured_at', { ascending: false })),
+        readAllRows(() => req.supabase.from('atg_readings').select('id,station_id,tank_id,observed_at,received_at,tank_level_units,unit_of_measure,level_mm,water_level_mm,temperature_c,quality,device_status').in('station_id', stationIds).order('observed_at', { ascending: false })),
+        readAllRows(() => req.supabase.from('tank_delivery_gauge_reviews').select('id,station_id,tank_id,delivery_id,unit_of_measure,expected_stock_units,measured_stock_units,variance_units,measurement_method,status,submitted_at,submitted_by,submission_notes,review_note,reviewed_at').in('station_id', stationIds).eq('status', 'pending').order('submitted_at', { ascending: false })),
+        readAllRows(() => req.supabase.from('tank_delivery_gauge_reviews').select('id,station_id,tank_id,delivery_id,unit_of_measure,status,expected_stock_units,measured_stock_units,variance_units,measurement_method,submitted_at,reviewed_at,review_note,submission_notes,submitted_by').in('station_id', stationIds).order('submitted_at', { ascending: false })),
+        readAllRows(() => req.supabase.from('tank_deliveries').select('id,station_id,tank_id,supplier_name,delivery_reference,quantity_units,unit_of_measure,unit_cost_per_unit,delivered_at').in('station_id', stationIds).order('delivered_at', { ascending: false })),
+        readAllRows(() => req.supabase.from('tank_deliveries').select('id,tank_id,quantity_units,unit_of_measure').in('station_id', stationIds).gte('delivered_at', dayStart).order('delivered_at')),
+        readAllRows(() => req.supabase.from('delivery_receipt_checks').select('delivery_id,actual_quantity,status').in('station_id', stationIds)),
+      ]);
+      for (const result of [tankQ,nozzleQ,litreSalesQ,kgSalesQ,litreWeekQ,kgWeekQ,litreMonthQ,kgMonthQ,litreChecksQ,kgChecksQ,atgQ,reviewQ,reviewAllQ,deliveryQ,deliveryTodayQ,receiptChecksQ]) if (result.error) throw result.error;
+
+      const tanks = tankQ.data || [];
+      const productIds = [...new Set(tanks.map(row => row.product_id).filter(Boolean))];
+      const [positionsByStation, productsQ] = await Promise.all([
+        Promise.all(stationIds.map(async stationId => {
+          const result = await req.supabase.rpc('get_station_tank_stock_positions', { p_station_id: stationId });
+          if (result.error) throw result.error;
+          return [stationId, result.data || []];
+        })),
+        productIds.length ? req.supabase.from('fuel_products').select('id,name').in('id', productIds) : Promise.resolve({ data: [], error: null }),
+      ]);
+      if (productsQ.error) throw productsQ.error;
+      const positions = new Map(positionsByStation.flatMap(([stationId, rows]) => rows.map(row => [row.tank_id, { ...row, station_id: stationId }])));
+      const productNames = new Map((productsQ.data || []).map(row => [row.id, row.name]));
+      const nozzleTank = new Map((nozzleQ.data || []).map(row => [row.id, row.tank_id]));
+      const sumSalesByTank = (litreRows, kgRows, quantityFieldLitre, quantityFieldKg) => {
+        const totals = new Map();
+        for (const row of litreRows || []) { const tankId = nozzleTank.get(row.nozzle_id); if (tankId) { const item = totals.get(tankId) || { units: 0, amount: 0 }; item.units += Number(row[quantityFieldLitre] || 0); item.amount += Number(row.expected_amount || 0); totals.set(tankId, item); } }
+        for (const row of kgRows || []) { const tankId = nozzleTank.get(row.nozzle_id); if (tankId) { const item = totals.get(tankId) || { units: 0, amount: 0 }; item.units += Number(row[quantityFieldKg] || 0); item.amount += Number(row.expected_amount || 0); totals.set(tankId, item); } }
+        return totals;
+      };
+      const dailySalesByTank = sumSalesByTank(litreSalesQ.data, kgSalesQ.data, 'litres_sold', 'kg_sold');
+      const weeklySalesByTank = sumSalesByTank(litreWeekQ.data, kgWeekQ.data, 'litres_sold', 'kg_sold');
+      const monthlySalesByTank = sumSalesByTank(litreMonthQ.data, kgMonthQ.data, 'litres_sold', 'kg_sold');
+      const soldByTank = new Map([...dailySalesByTank].map(([id, value]) => [id, value.units]));
+      const reviewStatusByDelivery = new Map((reviewAllQ.data || []).map(row => [row.delivery_id, row]));
+      const receiptByDelivery = new Map((receiptChecksQ.data || []).map(row => [row.delivery_id, row]));
+      const latest = rows => { const map = new Map(); for (const row of rows || []) if (!map.has(row.tank_id)) map.set(row.tank_id, row); return map; };
+      const physicalByTank = new Map([...latest(litreChecksQ.data), ...latest(kgChecksQ.data)]);
+      const latestDeliveryGaugeByTank = latest(reviewAllQ.data || []);
+      const atgByTank = latest(atgQ.data);
+      const reviewByTank = new Map();
+      for (const row of reviewQ.data || []) { if (!reviewByTank.has(row.tank_id)) reviewByTank.set(row.tank_id, []); reviewByTank.get(row.tank_id).push(row); }
+      const deliveryByTank = new Map();
+      const approvedDeliveryCostByTank = new Map();
+      for (const row of deliveryQ.data || []) {
+        if (!deliveryByTank.has(row.tank_id)) deliveryByTank.set(row.tank_id, row);
+        const review = reviewStatusByDelivery.get(row.id);
+        if (!review || review.status === 'approved') {
+          const item = approvedDeliveryCostByTank.get(row.tank_id) || { units: 0, cost: 0 };
+          const receipt = receiptByDelivery.get(row.id);
+          const acceptedUnits = receipt && ['matched', 'short', 'over'].includes(receipt.status) ? Number(receipt.actual_quantity || 0) : Number(row.quantity_units || 0);
+          item.units += acceptedUnits;
+          item.cost += acceptedUnits * Number(row.unit_cost_per_unit || 0);
+          approvedDeliveryCostByTank.set(row.tank_id, item);
+        }
+      }
+      const receivedTodayByTank = new Map();
+      for (const row of deliveryTodayQ.data || []) { const review = reviewStatusByDelivery.get(row.id); if (!review || review.status === 'approved') { const receipt = receiptByDelivery.get(row.id); const acceptedUnits = receipt && ['matched', 'short', 'over'].includes(receipt.status) ? Number(receipt.actual_quantity || 0) : Number(row.quantity_units || 0); receivedTodayByTank.set(row.tank_id, (receivedTodayByTank.get(row.tank_id) || 0) + acceptedUnits); } }
+      const branchRows = stations.map(station => {
+        const branchTanks = tanks.filter(tank => tank.station_id === station.id).map(tank => {
+          const unit = tank.unit_of_measure || 'litre';
+          const position = positions.get(tank.id);
+          const stockCheck = physicalByTank.get(tank.id) || null;
+          const deliveryGauge = latestDeliveryGaugeByTank.get(tank.id) || null;
+          const useDeliveryGauge = Boolean(deliveryGauge && (!stockCheck || new Date(deliveryGauge.submitted_at).getTime() > new Date(stockCheck.measured_at).getTime()));
+          const physical = useDeliveryGauge ? { id: deliveryGauge.id, measured_at: deliveryGauge.submitted_at, book_stock_litres: unit === 'litre' ? deliveryGauge.expected_stock_units : null, book_stock_kg: unit === 'kg' ? deliveryGauge.expected_stock_units : null, measured_stock_litres: unit === 'litre' ? deliveryGauge.measured_stock_units : null, measured_stock_kg: unit === 'kg' ? deliveryGauge.measured_stock_units : null, variance_litres: unit === 'litre' ? deliveryGauge.variance_units : null, variance_kg: unit === 'kg' ? deliveryGauge.variance_units : null, measurement_method: deliveryGauge.measurement_method, notes: deliveryGauge.submission_notes || null, reviewNote: deliveryGauge.review_note || null, reviewedAt: deliveryGauge.reviewed_at || null, source: 'delivery_gauge', reviewStatus: deliveryGauge.status } : stockCheck;
+          const atg = atgByTank.get(tank.id) || null;
+          const latestDelivery = deliveryByTank.get(tank.id) || null;
+          const pendingReviews = reviewByTank.get(tank.id) || [];
+          const book = position ? Number(position.book_stock_units) : null;
+          const physicalQty = physical ? Number(unit === 'kg' ? physical.measured_stock_kg : physical.measured_stock_litres) : null;
+          const weekSales = weeklySalesByTank.get(tank.id) || { units: 0, amount: 0 };
+          const monthSales = monthlySalesByTank.get(tank.id) || { units: 0, amount: 0 };
+          const deliveryCost = approvedDeliveryCostByTank.get(tank.id) || { units: 0, cost: 0 };
+          const openingQty = Number(tank.opening_stock_units || 0);
+          const openingCost = tank.opening_stock_unit_cost == null ? null : Number(tank.opening_stock_unit_cost);
+          const costKnown = (openingQty <= 0 || openingCost != null) && (deliveryCost.units <= 0 || deliveryCost.cost >= 0);
+          const costUnits = (openingQty * (openingCost ?? 0)) + deliveryCost.cost;
+          const costQty = openingQty + deliveryCost.units;
+          const weightedUnitCost = costKnown && costQty > 0 ? costUnits / costQty : null;
+          const remainingStockCost = weightedUnitCost == null || book == null ? null : Number((Math.max(0, book) * weightedUnitCost).toFixed(2));
+          const dailySales = dailySalesByTank.get(tank.id) || { units: 0, amount: 0 };
+          return {
+            id: tank.id, name: tank.name, productName: productNames.get(tank.product_id) || null, unitOfMeasure: unit,
+            capacityUnits: tank.capacity_units == null ? null : Number(tank.capacity_units), openingStockUnits: tank.opening_stock_units == null ? null : Number(tank.opening_stock_units), bookStockUnits: book,
+            soldTodayUnits: Number(soldByTank.get(tank.id) || 0), soldWeekUnits: Number(weekSales.units.toFixed(2)), soldMonthUnits: Number(monthSales.units.toFixed(2)), salesTodayAmount: Number(dailySales.amount.toFixed(2)), salesWeekAmount: Number(weekSales.amount.toFixed(2)), salesMonthAmount: Number(monthSales.amount.toFixed(2)), weightedUnitCost: weightedUnitCost == null ? null : Number(weightedUnitCost.toFixed(4)), remainingStockCost, costBasisComplete: costKnown && weightedUnitCost != null, receivedTodayUnits: Number(receivedTodayByTank.get(tank.id) || 0), physicalCheck: physical ? { id: physical.id, measuredAt: physical.measured_at, bookStockUnits: Number(unit === 'kg' ? physical.book_stock_kg : physical.book_stock_litres), measuredStockUnits: physicalQty, varianceUnits: Number(unit === 'kg' ? physical.variance_kg : physical.variance_litres), measurementMethod: physical.measurement_method, notes: physical.notes || null, source: physical.source || 'physical_stock_check', reviewStatus: physical.reviewStatus || null, reviewNote: physical.reviewNote || null, reviewedAt: physical.reviewedAt || null } : null,
+            atgReading: atg ? { id: atg.id, observedAt: atg.observed_at, tankLevelUnits: Number(atg.tank_level_units), quality: atg.quality, levelMm: atg.level_mm, waterLevelMm: atg.water_level_mm, temperatureC: atg.temperature_c, deviceStatus: atg.device_status, isFresh: new Date(atg.observed_at).getTime() >= Date.parse(staleBefore) } : null,
+            latestDelivery, pendingDeliveryReviews: pendingReviews,
+            physicalBookStockUnits: physical ? Number(unit === 'kg' ? physical.book_stock_kg : physical.book_stock_litres) : null,
+            physicalVarianceUnits: physical ? Number(unit === 'kg' ? physical.variance_kg : physical.variance_litres) : null,
+            physicalVarianceValue: physical && weightedUnitCost != null ? Number((Number(unit === 'kg' ? physical.variance_kg : physical.variance_litres) * weightedUnitCost).toFixed(2)) : null,
+            stockStatus: !physical ? 'measurement_missing' : physical && Math.abs(Number(unit === 'kg' ? physical.variance_kg : physical.variance_litres)) > 0.01 ? 'variance' : atg && (new Date(atg.observed_at).getTime() < Date.parse(staleBefore) || atg.quality !== 'valid') ? 'atg_stale' : 'visible',
+          };
+        });
+        return { id: station.id, name: station.name, address: station.address || null, status: station.status, tanks: branchTanks };
+      });
+      const allTanks = branchRows.flatMap(branch => branch.tanks);
+      const stationById = new Map(stations.map(station => [station.id, station]));
+      const tankById = new Map(tanks.map(tank => [tank.id, tank]));
+      const deliveryById = new Map((deliveryQ.data || []).map(row => [row.id, row]));
+      const pendingSubmitterIds = [...new Set((reviewQ.data || []).map(row => row.submitted_by).filter(Boolean))];
+      const submitterProfiles = new Map();
+      for (let i = 0; i < pendingSubmitterIds.length; i += 5) {
+        const batch = pendingSubmitterIds.slice(i, i + 5);
+        const profiles = await Promise.all(batch.map(async userId => {
+          try {
+            const result = await req.supabase.auth.admin.getUserById(userId);
+            const user = result.data?.user;
+            const metadata = user?.user_metadata || {};
+            const fullName = metadata.full_name || metadata.name || metadata.display_name || null;
+            return [userId, { fullName: typeof fullName === 'string' && fullName.trim() ? fullName.trim() : null, email: user?.email || null }];
+          } catch { return [userId, null]; }
+        }));
+        for (const [userId, profile] of profiles) submitterProfiles.set(userId, profile);
+      }
+      const pendingDeliveryReviews = (reviewQ.data || []).map(review => {
+        const delivery = deliveryById.get(review.delivery_id);
+        const submitter = submitterProfiles.get(review.submitted_by);
+        const varianceValue = delivery?.unit_cost_per_unit == null ? null : Number((Number(review.variance_units || 0) * Number(delivery.unit_cost_per_unit)).toFixed(2));
+        return { ...review, submittedByName: submitter?.fullName || submitter?.email || 'Manager identity unavailable', supplierName: delivery?.supplier_name || null, deliveryReference: delivery?.delivery_reference || null, deliveredQuantityUnits: delivery ? Number(delivery.quantity_units || 0) : null, unitCostPerUnit: delivery?.unit_cost_per_unit == null ? null : Number(delivery.unit_cost_per_unit), varianceValue, branchName: stationById.get(review.station_id)?.name || 'Branch name unavailable', tankName: tankById.get(review.tank_id)?.name || 'Tank no longer active / not configured' };
+      });
+      return res.json({ data: {
+        generatedAt: now.toISOString(), currency, branches: branchRows, pendingDeliveryReviews,
+        totals: { tanks: allTanks.length, pendingDeliveryReviews: pendingDeliveryReviews.length, missingPhysicalChecks: allTanks.filter(tank => !tank.physicalCheck).length, staleAtgReadings: allTanks.filter(tank => tank.atgReading && !tank.atgReading.isFresh).length, varianceTanks: allTanks.filter(tank => tank.stockStatus === 'variance').length },
+        periods: { weekStartsAt: weekStart, monthStartsAt: monthStart, timezone: 'UTC' },
+        caveats: ['Book stock is calculated from approved deliveries, approved meter sales and recorded stock movements.', 'Physical gauge readings and ATG telemetry are displayed as separate evidence and never overwrite book stock.', 'Sales today include approved meter readings only; litres and kilograms are kept separate.', 'A missing physical check or ATG reading is reported as missing, not zero.', 'Weekly and monthly sales include approved meter readings only. Tank cost valuation is an indicative weighted-average inventory estimate and is unavailable when opening-stock cost is missing.', 'A physical-versus-book difference is a variance requiring investigation, not proof of theft, negligence or wrongdoing.'],
+      } });
     } catch (e) { next(e); }
   });
 
@@ -954,8 +1129,8 @@ export default function companyRoutes() {
 
   r.post('/expenses/:id/review', async (req, res, next) => {
     try {
-      const p=z.object({approve:z.boolean(),note:z.string().trim().max(500).optional()}).superRefine((value,ctx)=>{if(!value.approve&&(!value.note||value.note.length<3))ctx.addIssue({code:z.ZodIssueCode.custom,path:['note'],message:'A rejection reason of at least 3 characters is required.'})}).safeParse(req.body);
-      if(!p.success)return res.status(400).json({error:{code:'VALIDATION_ERROR',message:'Choose approve or reject. A rejection must include a reason of at least 3 characters.'}});
+      const p=z.object({approve:z.boolean(),note:z.string().trim().min(5).max(500)}).safeParse(req.body);
+      if(!p.success)return res.status(400).json({error:{code:'VALIDATION_ERROR',message:'Choose approve or reject and provide a review reason of at least 5 characters.'}});
       const leader=await companyLeadership(req);
       if(!leader)return res.status(403).json({error:{code:'FORBIDDEN',message:'Only a company owner or director can review expenses.'}});
       const existing=await req.supabase.from('operating_expenses').select('id,company_id,status,requested_by').eq('id',req.params.id).eq('company_id',leader.company_id).maybeSingle();

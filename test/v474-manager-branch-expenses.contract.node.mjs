@@ -28,8 +28,6 @@ test('company expense rejection requires a meaningful reason', () => {
   assert.notEqual(start, -1);
   const end = companies.indexOf("r.post('/expenses/:id/pay'", start);
   const route = companies.slice(start, end);
-  assert.match(route, /superRefine/);
-  assert.match(route, /!value\.approve/);
-  assert.match(route, /value\.note\.length<3/);
-  assert.match(route, /rejection reason of at least 3 characters/i);
+  assert.match(route, /note:z\.string\(\)\.trim\(\)\.min\(5\)/);
+  assert.match(route, /review reason of at least 5 characters/i);
 });

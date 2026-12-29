@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { createResilientFetch } from "./resilientFetch.js";
 
 export function createSupabase(config = {}) {
   const supabaseUrl = config.supabaseUrl?.trim();
@@ -27,6 +28,9 @@ export function createSupabase(config = {}) {
 
   return createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
-    global: { headers: { "X-Client-Info": "hysmart-station-server" } },
+    global: {
+      headers: { "X-Client-Info": "hysmart-station-server" },
+      fetch: createResilientFetch(),
+    },
   });
 }

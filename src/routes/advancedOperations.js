@@ -73,7 +73,7 @@ export default function advancedOperationsRoutes() {
       ]);
       const error = queries.find(q => q.error)?.error; if (error) throw error;
       const [deliveryChecks, shopProducts, shopSales, anomalies, integrations, integrationEvents, auditEvents] = queries.map(q => q.data || []);
-      res.json({ data: { station: scope.station, permissions: { canManage: scope.canManage, canOperate: scope.canOperate }, deliveryChecks, shopProducts, shopSales, anomalies, integrations: integrations.map(({ credential_reference, ...row }) => ({ ...row, credentialConfigured: Boolean(credential_reference) })), integrationEvents, auditEvents } });
+      res.json({ data: { station: scope.station, permissions: { canManage: scope.canManage, canOperate: scope.canOperate, isOwner: scope.owner, isManager: scope.manager, isAttendant: scope.attendant }, deliveryChecks, shopProducts, shopSales, anomalies, integrations: integrations.map(({ credential_reference, ...row }) => ({ ...row, credentialConfigured: Boolean(credential_reference) })), integrationEvents, auditEvents } });
     } catch (e) { next(e); }
   });
 
@@ -82,6 +82,7 @@ export default function advancedOperationsRoutes() {
     if (!p.success || !uuid.safeParse(req.params.deliveryId).success) return fail(res, 400, 'VALIDATION_ERROR', 'Provide a valid delivery, actual received quantity and optional invoice details.');
     try {
       const scope = await scoped(req, res, p.data.stationId, true); if (!scope) return;
+      if (!scope.manager) return fail(res, 403, 'BRANCH_MANAGER_REQUIRED', 'Supplier receipt verification must be completed by the assigned Branch Manager. Company leadership can inspect the verification and supporting evidence.');
       const deliveryQ = await req.supabase.from('tank_deliveries').select('id,station_id,supplier_name,delivery_reference,quantity_units,quantity_litres,unit_cost_per_unit,unit_cost_per_litre,unit_of_measure,delivered_at').eq('id', req.params.deliveryId).eq('station_id', scope.station.id).maybeSingle();
       if (deliveryQ.error) throw deliveryQ.error;
       if (!deliveryQ.data) return fail(res, 404, 'DELIVERY_NOT_FOUND', 'Delivery not found for this station.');
@@ -144,6 +145,7 @@ export default function advancedOperationsRoutes() {
     const p = checkoutSchema.safeParse(req.body); if (!p.success) return fail(res, 400, 'VALIDATION_ERROR', 'Provide a valid payment method, unique idempotency key and sale items.');
     try {
       const scope = await scoped(req, res, p.data.stationId); if (!scope) return;
+      if (scope.owner) return fail(res, 403, 'BRANCH_POS_OPERATOR_REQUIRED', 'Company owners/directors have read-only POS oversight. The assigned Branch Manager or attendant must post shop sales.');
       if (p.data.discountAmount > 0 && !scope.canManage) return fail(res, 403, 'DISCOUNT_APPROVAL_REQUIRED', 'Only a manager can apply a shop sale discount.');
       if (p.data.paymentMethod === 'credit' && !scope.canManage) return fail(res, 403, 'CREDIT_APPROVAL_REQUIRED', 'Only a manager can post a credit sale.');
       const result = await req.supabase.rpc('checkout_shop_sale', { p_station_id: scope.station.id, p_company_id: scope.station.company_id, p_cashier_user_id: req.user.id, p_idempotency_key: p.data.idempotencyKey, p_payment_method: p.data.paymentMethod, p_payment_reference: p.data.paymentReference || null, p_discount_amount: p.data.discountAmount, p_items: p.data.items });

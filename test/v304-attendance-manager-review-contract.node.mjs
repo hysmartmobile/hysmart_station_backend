@@ -10,7 +10,7 @@ test('completed attendance is submitted for approval and only the exact active b
   assert.match(route, /ATTENDANCE_SUBMITTED_FOR_MANAGER_REVIEW/);
   assert.match(route, /notification_inbox/);
   assert.match(route, /attendance-review:/);
-  assert.match(route, /targetMembership\.data\.role === 'ATTENDANT' && !a\.manager/);
+  assert.match(route, /targetMembership\.data\.role === 'ATTENDANT' && \(!a\.manager \|\| a\.owner\)/);
   assert.match(route, /targetMembership\.data\.role === 'STATION_MANAGER' && !a\.owner/);
   assert.match(route, /\.eq\('id',\s*req\.params\.id\)\.eq\('station_id',\s*p\.data\.stationId\)/);
   assert.match(route, /SELF_APPROVAL_NOT_ALLOWED/);

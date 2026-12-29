@@ -39,6 +39,10 @@ Apply migrations in order after the existing migration history:
 - 0114_payroll_staff_identity_and_iou.sql
 - 0115_payroll_staff_service_role_identity_fix.sql
 
+## Additional leadership review boundary
+
+- Migration `0116_separate_company_oversight_from_manager_sales_review.sql` keeps attendant sales approval exclusively with the exact assigned Branch Manager. Company Owner/Director accounts retain company-wide visibility and review of branch submissions without bypassing manager-level attendant sales review.
+
 ## Release and deployment precautions
 
 - Back up the database and apply migrations in staging first.

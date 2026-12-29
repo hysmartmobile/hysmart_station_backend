@@ -420,6 +420,9 @@ export default function controlsRoutes() {
         if (!a) {
           return;
         }
+        if (!a.manager || a.owner) {
+          return fail(res, 403, 'BRANCH_MANAGER_ENTRY_REQUIRED', 'Physical tank-dip readings must be entered by the assigned Branch Manager. Company leadership has oversight access only.');
+        }
 
         const {
           data: tank,
@@ -575,7 +578,7 @@ export default function controlsRoutes() {
         if (!a) {
           return;
         }
-        if (!a.manager) {
+        if (!a.manager || a.owner) {
           return fail(res, 403, 'BRANCH_MANAGER_ENTRY_REQUIRED', 'Only the active manager assigned to this branch may submit stock adjustment requests. Company leadership reviews the request independently.');
         }
 
@@ -663,7 +666,7 @@ export default function controlsRoutes() {
     if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', 'Enter a non-zero kilogram adjustment and explain the reason.');
     try {
       const a = await checked(req, res, parsed.data.stationId, true); if (!a) return;
-      if (!a.manager) return fail(res, 403, 'BRANCH_MANAGER_ENTRY_REQUIRED', 'Only the active manager assigned to this branch may submit stock adjustment requests. Company leadership reviews the request independently.');
+      if (!a.manager || a.owner) return fail(res, 403, 'BRANCH_MANAGER_ENTRY_REQUIRED', 'Only the active manager assigned to this branch may submit stock adjustment requests. Company leadership reviews the request independently.');
       const { data: tank, error: te } = await req.supabase.from('station_tanks').select('id,unit_of_measure').eq('id', parsed.data.tankId).eq('station_id', parsed.data.stationId).maybeSingle();
       if (te) throw te;
       if (!tank) return fail(res, 404, 'INVALID_TANK', 'Choose a tank at this station.');
